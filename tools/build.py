@@ -129,8 +129,8 @@ def configure(source, build, prefix, *, wasm=False, pic=False, llvm=False):
 def reference(source, version):
     base = build_directory(version)
     build, prefix, template = base / "stock", base / "reference", base / "template"
-    configure(source, build, prefix)
     if not (template / "PG_VERSION").is_file():
+        configure(source, build, prefix)
         run(["make", "-s", f"-j{JOBS}", "-C", "src", "install"], build)
         with tempfile.TemporaryDirectory(dir=base) as tmp:
             data = Path(tmp) / "data"
@@ -190,7 +190,7 @@ def engine(source, base, out, target):
     )
     stage = build / "planner"
     stage.mkdir(exist_ok=True)
-    catalog_image(source, base, stage / "catalog_image.inc")
+    catalog_image(base, stage / "catalog_image.inc")
     planner_settings(source, base, stage / "planner_settings.inc")
     fmgr = stage / "fmgrtab.c"
     dispatch = backend / "utils/fmgrtab.c"
@@ -323,7 +323,7 @@ def lint_c(source: Path, base: Path):
     server_headers = base / "reference/include/postgresql/server"
     with tempfile.TemporaryDirectory(dir=base) as directory:
         generated = Path(directory)
-        catalog_image(source, base, generated / "catalog_image.inc")
+        catalog_image(base, generated / "catalog_image.inc")
         planner_settings(source, base, generated / "planner_settings.inc")
         sources = sorted((ROOT / "native").glob("*.c"))
         sources.extend(sorted((ROOT / "tools").glob("*.c")))

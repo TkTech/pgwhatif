@@ -37,7 +37,7 @@ def literal(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def generate(source: Path, base: Path, output: Path):
+def generate(base: Path, output: Path):
     exporter = Path(__file__).with_name("catalog_export.c")
     with tempfile.TemporaryDirectory(dir=base) as directory:
         work = Path(directory)
@@ -54,8 +54,7 @@ def generate(source: Path, base: Path, output: Path):
                 ),
                 "-fPIC",
                 "-D_GNU_SOURCE",
-                "-I" + str(base / "stock/src/include"),
-                "-I" + str(source / "src/include"),
+                "-I" + str(base / "reference/include/postgresql/server"),
                 exporter,
                 "-o",
                 module,

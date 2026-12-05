@@ -11,14 +11,13 @@ BUILD_FLAGS ?=
 major_arg = $(if $(VERSION),--version "$(VERSION)")
 cache_arg = $(if $(SOURCE_CACHE),--source-cache "$(SOURCE_CACHE)")
 
-.PHONY: help native web extract check-patches test-tools test verify lint lint-style lint-c format wheel sdist release-wheel npm-pack
+.PHONY: help native web extract check-patches test verify lint lint-style lint-c format wheel sdist release-wheel npm-pack
 
 help:
 	@printf '%s\n' \
 	  'make native      Build the native engines for Python' \
 	  'make web         Build the WebAssembly engines and worker' \
 	  'make extract     Export the C header, shared library, and LLVM bitcode' \
-	  'make test-tools  Test the build tooling without compiling PostgreSQL' \
 	  'make check-patches  Apply the patch series to each pinned release' \
 	  'make test        Compare native plans with stock PostgreSQL' \
 	  'make verify      Compare stock, native, and WebAssembly results' \
@@ -37,9 +36,6 @@ native extract check-patches:
 
 web:
 	"$(PYTHON)" tools/build.py web $(major_arg) $(cache_arg) --out "$(WEB_DIR)"
-
-test-tools:
-	$(PYTEST) tests/test_tools.py
 
 test: native
 	$(PYTEST) tests $(if $(VERSION),--pg-version "$(VERSION)") $(if $(filter 1,$(LARGE)),--large)

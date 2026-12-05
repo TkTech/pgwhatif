@@ -4,24 +4,38 @@ Run the real PostgreSQL 14–19 query planners against a schema and statistics y
 supply. Change a row estimate, add a hypothetical index, or tweak table
 statistics to see how the plan changes in real time.
 
-Currently available as a C library, Python binding, and WASM.
+Currently available as a C library, Python binding, and WASM. This is the
+underlying engine that powers the Query Lab and index advisories on
+https://pgeye.com / https://github.com/tktech/pgeye, check em out.
 
 ## Python
 
-Install from PyPI with `python -m pip install pgwhatif`. The wheels target Python 3.12 and later
-on glibc Linux and macOS 14 or later, on x86-64 and ARM64.
-This example compares a generic plan before and after adding an index.
+Install from PyPI with:
 
+```
+python -m pip install pgwhatif
+```
+
+This example compares a generic plan before and after adding an index:
 ```python
 from pgwhatif import Column, Relation, Snapshot, plan
 
-orders = Relation("orders", [Column("id", "bigint", n_distinct=-1)], rows=10_000, pages=100)
-snapshot = Snapshot(version=16, relations=[orders])
+snapshot = Snapshot(
+    version=16,
+    relations=[
+        Relation("orders", [Column("id", "bigint", n_distinct=-1)], rows=10_000, pages=100)
+    ]
+)
 sql = "SELECT id FROM orders WHERE id = $1"
 
 baseline = plan(sql, snapshot=snapshot)
-index = "CREATE INDEX by_id ON public.orders (id)"
-scenario = plan(sql, snapshot=snapshot, hypothetical_indexes=[index])
+scenario = plan(
+    sql, 
+    snapshot=snapshot,
+    hypothetical_indexes=[
+        "CREATE INDEX by_id ON public.orders (id)"
+    ]
+)
 print(baseline.root.node_type, scenario.root.node_type)  # Seq Scan, Index Only Scan
 ```
 

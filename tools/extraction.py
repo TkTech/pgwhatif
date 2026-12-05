@@ -348,6 +348,7 @@ DARWIN_HOST = {
     "__strcat_chk",
     "__snprintf_chk",
     "__vsnprintf_chk",
+    "fls",  # PostgreSQL 14 and 15 use libc to find the highest set bit on Darwin.
     "isascii",
     "sigsetjmp",
 }
