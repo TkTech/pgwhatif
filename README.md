@@ -22,19 +22,13 @@ from pgwhatif import Column, Relation, Snapshot, plan
 
 snapshot = Snapshot(
     version=16,
-    relations=[
-        Relation("orders", [Column("id", "bigint", n_distinct=-1)], rows=10_000, pages=100)
-    ]
+    relations=[Relation("orders", [Column("id", "bigint", n_distinct=-1)], rows=10_000, pages=100)],
 )
 sql = "SELECT id FROM orders WHERE id = $1"
 
 baseline = plan(sql, snapshot=snapshot)
 scenario = plan(
-    sql, 
-    snapshot=snapshot,
-    hypothetical_indexes=[
-        "CREATE INDEX by_id ON public.orders (id)"
-    ]
+    sql, snapshot=snapshot, hypothetical_indexes=["CREATE INDEX by_id ON public.orders (id)"]
 )
 print(baseline.root.node_type, scenario.root.node_type)  # Seq Scan, Index Only Scan
 ```
