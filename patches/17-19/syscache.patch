@@ -1,0 +1,10 @@
+--- a/src/backend/utils/cache/catcache.c
++++ b/src/backend/utils/cache/catcache.c
+@@ -2106,4 +2106,7 @@ ReleaseCatCacheList
+ ReleaseCatCacheList(CatCList *list)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return;
++#endif
+ 	ReleaseCatCacheListWithOwner(list, CurrentResourceOwner);
+ }

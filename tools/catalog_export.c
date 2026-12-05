@@ -1,0 +1,57 @@
+/* Build tool. Only the unmodified reference backend loads this module. */
+#include "postgres.h"
+#include "fmgr.h"
+#include "access/heapam.h"
+#include "access/heaptoast.h"
+#include "access/table.h"
+#include "access/tableam.h"
+#include "catalog/pg_attribute.h"
+#include "catalog/pg_proc.h"
+#include "lib/stringinfo.h"
+#include "utils/rel.h"
+
+PG_MODULE_MAGIC;
+PG_FUNCTION_INFO_V1(pgwhatif_export_catalog);
+
+static void append_word(StringInfo out, uint32 value)
+{
+    appendBinaryStringInfo(out, (const char *)&value, sizeof(value));
+}
+
+Datum pgwhatif_export_catalog(PG_FUNCTION_ARGS)
+{
+    Oid oid = PG_GETARG_OID(0);
+    Relation rel = table_open(oid, AccessShareLock);
+    TupleDesc desc = RelationGetDescr(rel);
+    TableScanDesc scan;
+    HeapTuple tuple;
+    StringInfoData out;
+    bytea *result;
+    int i;
+
+    initStringInfo(&out);
+    append_word(&out, oid);
+    append_word(&out, desc->natts);
+    for (i = 0; i < desc->natts; i++)
+        appendBinaryStringInfo(&out, (const char *)TupleDescAttr(desc, i),
+                               ATTRIBUTE_FIXED_PART_SIZE);
+    scan = table_beginscan_catalog(rel, 0, NULL);
+    while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL) {
+        HeapTuple flat;
+        /* Omit the exporter itself, including its temporary module pathname. */
+        if (oid == ProcedureRelationId &&
+            !strcmp(NameStr(((Form_pg_proc)GETSTRUCT(tuple))->proname), "pgwhatif_export_catalog"))
+            continue;
+        flat = toast_flatten_tuple(tuple, desc);
+        append_word(&out, flat->t_len);
+        appendBinaryStringInfo(&out, (const char *)flat->t_data, flat->t_len);
+        heap_freetuple(flat);
+    }
+    append_word(&out, 0);
+    table_endscan(scan);
+    table_close(rel, AccessShareLock);
+    result = palloc(VARHDRSZ + out.len);
+    SET_VARSIZE(result, VARHDRSZ + out.len);
+    memcpy(VARDATA(result), out.data, out.len);
+    PG_RETURN_BYTEA_P(result);
+}

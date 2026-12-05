@@ -1,0 +1,28 @@
+FROM emscripten/emsdk:7.0.0@sha256:6bd7aef93408b10bf7b36642cb7c91119b302f720b9ec2d20439f73cf07fe894 AS sdk
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends cmake git ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+COPY tools/build-llvm.sh /usr/local/src/build-llvm.sh
+RUN --mount=type=cache,target=/tmp/llvm-tools \
+    sh /usr/local/src/build-llvm.sh /planner-llvm /tmp/llvm-tools
+
+FROM emscripten/emsdk:7.0.0@sha256:6bd7aef93408b10bf7b36642cb7c91119b302f720b9ec2d20439f73cf07fe894 AS builder
+USER root
+COPY --from=sdk /planner-llvm/ /emsdk/upstream/bin/
+RUN apt-get update && apt-get install -y --no-install-recommends bison flex git build-essential python3-venv \
+    && rm -rf /var/lib/apt/lists/* && useradd --uid 10001 --create-home planner \
+    && install -d -o planner -g planner /home/planner/src /home/planner/assets
+USER planner
+ENV EM_CACHE=/home/planner/.cache/emscripten
+WORKDIR /home/planner/src
+COPY --chown=planner:planner . .
+COPY --from=wheel --chown=planner:planner /pgwhatif-*-manylinux*x86_64.whl /home/planner/wheels/
+RUN --mount=type=cache,target=/home/planner/src/.build,uid=10001,gid=10001 \
+    make web WEB_DIR=/home/planner/assets \
+    && python3 -m venv /tmp/consumer \
+    && /tmp/consumer/bin/pip install --no-deps --no-index /home/planner/wheels/*.whl \
+    && /tmp/consumer/bin/pip install "pytest>=8.4,<10" \
+    && /tmp/consumer/bin/python -I -m pytest tests/test_planner.py --web-dir /home/planner/assets
+
+FROM scratch
+COPY --from=builder /home/planner/assets/ /

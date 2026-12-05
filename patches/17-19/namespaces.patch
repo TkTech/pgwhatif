@@ -1,0 +1,8 @@
+--- a/src/backend/catalog/namespace.c
++++ b/src/backend/catalog/namespace.c
+@@ -4365,4 +4365,5 @@ recomputeNamespacePath
+ 	if (pathChanged)
+ 		activePathGeneration++;
++#endif
+ }
+ 

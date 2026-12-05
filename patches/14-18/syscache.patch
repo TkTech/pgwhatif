@@ -1,0 +1,9 @@
+--- a/src/backend/utils/cache/syscache.c
++++ b/src/backend/utils/cache/syscache.c
+@@ -1383,5 +1383,5 @@
+ 		return InvalidOid;
+ 	result = heap_getattr(tuple, oidcol,
+-						  SysCache[cacheId]->cc_tupdesc,
++						  pgwhatif_catalog_desc(cacheinfo[cacheId].reloid),
+ 						  &isNull);
+ 	Assert(!isNull);			/* columns used as oids should never be NULL */

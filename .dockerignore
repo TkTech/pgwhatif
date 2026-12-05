@@ -1,0 +1,13 @@
+.build/
+build/
+dist/
+pgwhatif/engines/
+*.egg-info/
+**/__pycache__/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.git/
+.github/
+.venv/
+node_modules/

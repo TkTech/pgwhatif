@@ -1,0 +1,45 @@
+--- a/src/backend/optimizer/path/clausesel.c
++++ b/src/backend/optimizer/path/clausesel.c
+@@ -15,2 +15,3 @@
+ #include "postgres.h"
++#include "pgwhatif.h"
+ 
+@@ -981,2 +982,3 @@
+ 
++	pgwhatif_selectivity(clause, s1);
+ 	return s1;
+--- a/src/backend/optimizer/util/pathnode.c
++++ b/src/backend/optimizer/util/pathnode.c
+@@ -15,2 +15,3 @@
+ #include "postgres.h"
++#include "pgwhatif.h"
+ 
+@@ -623,2 +624,3 @@
+ 		{
++			pgwhatif_path(parent_rel, old_path, "displaced");
+ 			parent_rel->pathlist = foreach_delete_current(parent_rel->pathlist,
+@@ -653,2 +655,3 @@
+ 
++	pgwhatif_path(parent_rel, new_path, accept_new ? "retained" : "dominated");
+ 	if (accept_new)
+--- a/src/backend/optimizer/util/plancat.c
++++ b/src/backend/optimizer/util/plancat.c
+@@ -16,2 +16,3 @@
+ #include "postgres.h"
++#include "pgwhatif.h"
+ 
+@@ -160,2 +161,3 @@
+ 
++	pgwhatif_relation(varno, relationObjectId);
+ 	rel->min_attr = FirstLowInvalidHeapAttributeNumber + 1;
+@@ -478,3 +480,3 @@
+ 				{
+-					info->pages = RelationGetNumberOfBlocks(indexRelation);
++					info->pages = pgwhatif_index_pages(indexRelation);
+ 					info->tuples = rel->tuples;
+@@ -1315,2 +1317,5 @@
+ 	double		density;
++
++	if (pgwhatif_size(rel, pages, tuples, allvisfrac))
++		return;
+ 

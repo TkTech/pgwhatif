@@ -1,0 +1,28 @@
+--- a/src/backend/utils/cache/partcache.c
++++ b/src/backend/utils/cache/partcache.c
+@@ -14,4 +14,5 @@
+ */
+ #include "postgres.h"
++#include "catalog_memory.h"
+ 
+ #include "access/hash.h"
+@@ -102,5 +103,5 @@
+ 			 RelationGetRelid(relation));
+ 
+-	partkeycxt = AllocSetContextCreate(CurTransactionContext,
++	partkeycxt = AllocSetContextCreate(pgwhatif_request_context(),
+ 									   "partition key",
+ 									   ALLOCSET_SMALL_SIZES);
+@@ -263,5 +264,4 @@
+ 	 * newly constructed key
+ 	 */
+-	MemoryContextSetParent(partkeycxt, CacheMemoryContext);
+ 	relation->rd_partkeycxt = partkeycxt;
+ 	relation->rd_partkey = key;
+@@ -410,5 +410,5 @@
+ 	if (result != NIL)
+ 	{
+-		rel->rd_partcheckcxt = AllocSetContextCreate(CacheMemoryContext,
++		rel->rd_partcheckcxt = AllocSetContextCreate(pgwhatif_request_context(),
+ 													 "partition constraint",
+ 													 ALLOCSET_SMALL_SIZES);

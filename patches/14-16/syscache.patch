@@ -1,0 +1,10 @@
+--- a/src/backend/utils/cache/catcache.c
++++ b/src/backend/utils/cache/catcache.c
+@@ -1935,4 +1935,7 @@ ReleaseCatCacheList
+ ReleaseCatCacheList(CatCList *list)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return;
++#endif
+ 	/* Safety checks to ensure we were handed a cache entry */
+ 	Assert(list->cl_magic == CL_MAGIC);

@@ -1,0 +1,605 @@
+/* Snapshot objects are catalog tuples and planner relation descriptors.
+ * Each request owns its overlay and discards it in one context reset. */
+#include "postgres.h"
+#include <math.h>
+#include "access/tableam.h"
+#include "access/attmap.h"
+#include "partitioning/partdesc.h"
+#include "rewrite/rewriteManip.h"
+#include "utils/partcache.h"
+#include "miscadmin.h"
+#include "access/amapi.h"
+#include "access/reloptions.h"
+#include "catalog/pg_index.h"
+#include "catalog/heap.h"
+#include "commands/defrem.h"
+#include "nodes/execnodes.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
+#include "parser/parse_utilcmd.h"
+#include "access/sysattr.h"
+#include "access/htup_details.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_authid_d.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_namespace.h"
+#include "catalog/pg_statistic.h"
+#include "catalog/pg_type.h"
+#include "utils/syscache.h"
+#include "access/brin.h"
+#include "catalog_memory.h"
+#include "parser/parse_type.h"
+#include "pgwhatif.h"
+#include "snapshot.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
+#include "utils/hsearch.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/typcache.h"
+
+typedef struct SnapshotRelation {
+    Oid oid;
+    Relation relation;
+    double rows;
+    BlockNumber pages;
+    double visible;
+    bool use_catalog_density;
+    int height;
+} SnapshotRelation;
+
+#define FIRST_SNAPSHOT_OID 0x40000000
+
+static HTAB *relations;
+static Oid next_oid;
+static void estimate_heap(Relation rel, int32 *widths, BlockNumber *pages, double *rows,
+                          double *visible)
+{
+    table_block_relation_estimate_size(rel, widths, pages, rows, visible,
+                                       MAXALIGN(SizeofHeapTupleHeader) + sizeof(ItemIdData),
+                                       BLCKSZ - SizeOfPageHeaderData);
+}
+
+static const TableAmRoutine planner_heap = {
+    .relation_estimate_size = estimate_heap,
+    .type = T_TableAmRoutine,
+};
+
+/* OIDs above FirstNormalObjectId in the snapshot are private to this call. */
+void pgwhatif_snapshot_reset(void)
+{
+    pgwhatif_partitions_reset();
+    relations = NULL;
+    next_oid = FIRST_SNAPSHOT_OID;
+    pgwhatif_overlay_reset();
+}
+
+Oid pgwhatif_type(const char *spec, int32 *mod)
+{
+    Oid oid;
+#if PG_VERSION_NUM >= 160000
+    parseTypeString(spec, &oid, mod, NULL);
+#else
+    parseTypeString(spec, &oid, mod, false);
+#endif
+    return oid;
+}
+
+static const char *identifier(JsonbContainer *obj, const char *key, const char *fallback)
+{
+    char *name = pgwhatif_string_field(obj, key, fallback);
+    if (!*name || strlen(name) >= NAMEDATALEN)
+        elog(ERROR, "invalid snapshot identifier for %s", key);
+    return name;
+}
+
+static Oid namespace_for(const char *name)
+{
+    FormData_pg_namespace row = {0};
+    Oid existing;
+    if (!strncmp(name, "pg_", 3) || !strcmp(name, "information_schema"))
+        elog(ERROR, "system schemas are reserved");
+    existing = get_namespace_oid(name, true);
+    if (OidIsValid(existing))
+        return existing;
+    row.oid = next_oid++;
+    namestrcpy(&row.nspname, name);
+    row.nspowner = BOOTSTRAP_SUPERUSERID;
+    pgwhatif_catalog_fixed(NamespaceRelationId, Anum_pg_namespace_nspowner, &row,
+                           offsetof(FormData_pg_namespace, nspowner) + sizeof(row.nspowner));
+    return row.oid;
+}
+
+static SnapshotRelation *relation_entry(Oid oid, HASHACTION action)
+{
+    if (!relations) {
+        HASHCTL ctl = {0};
+        ctl.keysize = sizeof(Oid);
+        ctl.entrysize = sizeof(SnapshotRelation);
+        ctl.hcxt = CurrentMemoryContext;
+        relations =
+            hash_create("snapshot relations", 64, &ctl, HASH_BLOBS | HASH_ELEM | HASH_CONTEXT);
+    }
+    return hash_search(relations, &oid, action, NULL);
+}
+
+static Relation descriptor(Oid oid, Form_pg_class row, TupleDesc attrs)
+{
+    SnapshotRelation *entry = relation_entry(oid, HASH_ENTER);
+    Relation relation = palloc0(sizeof(*relation));
+    relation->rd_id = oid;
+    relation->rd_rel = row;
+    relation->rd_att = attrs;
+    relation->rd_tableam = &planner_heap;
+    relation->rd_isvalid = relation->rd_indexvalid = relation->rd_statvalid =
+        relation->rd_fkeyvalid = true;
+    entry->relation = relation;
+    entry->rows = row->reltuples < 0 ? 0 : row->reltuples;
+    entry->pages = Max(row->relpages, 0);
+    entry->visible = row->relallvisible;
+    entry->height = -1;
+    entry->use_catalog_density = false;
+    return relation;
+}
+
+Relation pgwhatif_model_open(Oid oid, bool missing_ok)
+{
+    SnapshotRelation *entry = relation_entry(oid, HASH_FIND);
+    if (entry)
+        return entry->relation;
+    if (pgwhatif_has_catalog(oid)) {
+        int column = Anum_pg_class_oid;
+        Datum key = ObjectIdGetDatum(oid);
+        HeapTuple tuple = pgwhatif_cache_find(RelationRelationId, &column, 1, &key);
+        if (tuple)
+            return descriptor(oid, (Form_pg_class)GETSTRUCT(tuple), pgwhatif_catalog_desc(oid));
+    }
+    if (!missing_ok)
+        elog(ERROR, "relation %u is unavailable in the snapshot", oid);
+    return NULL;
+}
+
+static void column_stats(JsonbContainer *col, Form_pg_attribute attr, bool inherited)
+{
+    Datum values[Natts_pg_statistic] = {0};
+    bool nulls[Natts_pg_statistic] = {0};
+    Oid type = attr->atttypid;
+    if (!(pgwhatif_field(col, "n_distinct") || pgwhatif_field(col, "avg_width") ||
+          pgwhatif_field(col, "null_frac") || pgwhatif_field(col, "correlation")))
+        return;
+    memset(nulls + Anum_pg_statistic_stanumbers1 - 1, true,
+           Natts_pg_statistic - Anum_pg_statistic_stanumbers1 + 1);
+    values[Anum_pg_statistic_starelid - 1] = ObjectIdGetDatum(attr->attrelid);
+    values[Anum_pg_statistic_staattnum - 1] = Int16GetDatum(attr->attnum);
+    values[Anum_pg_statistic_stainherit - 1] = BoolGetDatum(inherited);
+    values[Anum_pg_statistic_stawidth - 1] = Int32GetDatum((int32)pgwhatif_number(
+        col, "avg_width", get_typavgwidth(type, attr->atttypmod), 0, INT_MAX));
+    values[Anum_pg_statistic_stanullfrac - 1] =
+        Float4GetDatum(pgwhatif_number(col, "null_frac", 0, 0, 1));
+    values[Anum_pg_statistic_stadistinct - 1] =
+        Float4GetDatum(pgwhatif_number(col, "n_distinct", 0, -1, 1e18));
+    if (pgwhatif_field(col, "correlation")) {
+        Oid op = lookup_type_cache(type, TYPECACHE_LT_OPR)->lt_opr;
+        if (OidIsValid(op)) {
+            Datum value = Float4GetDatum(pgwhatif_number(col, "correlation", 0, -1, 1));
+            values[Anum_pg_statistic_stakind1 - 1] = Int16GetDatum(STATISTIC_KIND_CORRELATION);
+            values[Anum_pg_statistic_staop1 - 1] = ObjectIdGetDatum(op);
+            values[Anum_pg_statistic_stacoll1 - 1] = ObjectIdGetDatum(attr->attcollation);
+            values[Anum_pg_statistic_stanumbers1 - 1] =
+                PointerGetDatum(construct_array(&value, 1, FLOAT4OID, 4, true, TYPALIGN_INT));
+            nulls[Anum_pg_statistic_stanumbers1 - 1] = false;
+        }
+    }
+    pgwhatif_catalog_insert(StatisticRelationId, values, nulls);
+}
+
+Relation pgwhatif_snapshot_table(JsonbContainer *spec)
+{
+    const char *name = identifier(spec, "name", NULL);
+    Oid nsp = namespace_for(identifier(spec, "schema", "public"));
+    List *columns = pgwhatif_items(spec, "columns");
+    int natts = list_length(columns);
+    TupleDesc attrs;
+    FormData_pg_class row = {0};
+    HeapTuple tuple;
+    Relation rel;
+    SnapshotRelation *entry;
+    ListCell *lc;
+    double width = MAXALIGN(SizeofHeapTupleHeader);
+    double rows = pgwhatif_number(spec, "rows", -1, 0, 1e18);
+    double pages = pgwhatif_number(spec, "pages", -1, 0, MaxBlockNumber);
+    int i = 0;
+    if (natts < 1 || natts > MaxHeapAttributeNumber)
+        elog(ERROR, "invalid number of columns in %s", name);
+    if (OidIsValid(get_relname_relid(name, nsp)))
+        elog(ERROR, "duplicate relation %s", name);
+    row.oid = next_oid++;
+    namestrcpy(&row.relname, name);
+    row.relnamespace = nsp;
+    row.relowner = BOOTSTRAP_SUPERUSERID;
+    row.relkind = RELKIND_RELATION;
+    row.relpersistence = RELPERSISTENCE_PERMANENT;
+    row.relam = HEAP_TABLE_AM_OID;
+    row.relnatts = natts;
+    attrs = CreateTemplateTupleDesc(natts);
+    /* PostgreSQL exposes ctid and the other system attributes via pg_attribute.
+     * They are addressable by name and negative attnum, outside the tuple descriptor. */
+    for (AttrNumber n = -1; n > FirstLowInvalidHeapAttributeNumber; n--) {
+        FormData_pg_attribute attr = *SystemAttributeDefinition(n);
+        attr.attrelid = row.oid;
+        pgwhatif_catalog_fixed(AttributeRelationId, Anum_pg_attribute_attcollation, &attr,
+                               ATTRIBUTE_FIXED_PART_SIZE);
+    }
+    foreach (lc, columns) {
+        JsonbContainer *column = pgwhatif_object(lfirst(lc));
+        int32 mod;
+        Oid type = pgwhatif_type(pgwhatif_string_field(column, "type", NULL), &mod);
+        const char *colname = identifier(column, "name", NULL);
+        Form_pg_attribute attr;
+        if (get_attnum(row.oid, colname) != InvalidAttrNumber)
+            elog(ERROR, "duplicate column %s", colname);
+        TupleDescInitEntry(attrs, i + 1, colname, type, mod, 0);
+        attr = TupleDescAttr(attrs, i);
+        attr->attrelid = row.oid;
+        attr->attnotnull = !pgwhatif_flag(column, "nullable", true);
+#if PG_VERSION_NUM >= 180000
+        populate_compact_attribute(attrs, i);
+#endif
+        pgwhatif_catalog_fixed(AttributeRelationId, Anum_pg_attribute_attcollation, attr,
+                               ATTRIBUTE_FIXED_PART_SIZE);
+        column_stats(column, attr, false);
+        if (pgwhatif_field(column, "inherited_stats"))
+            column_stats(pgwhatif_object(pgwhatif_field(column, "inherited_stats")), attr, true);
+        width += pgwhatif_number(column, "avg_width", get_typavgwidth(type, mod), 0, INT_MAX);
+        i++;
+    }
+#if PG_VERSION_NUM >= 190000
+    TupleDescFinalize(attrs);
+#endif
+    if (rows < 0) {
+        rows = pages < 0 ? 1000 : floor(pages * BLCKSZ / width);
+        pgwhatif_warning(
+            psprintf("%s: row count estimated from available size information.", name));
+    }
+    if (pages < 0) {
+        pages = Min(MaxBlockNumber, ceil(rows * width / BLCKSZ));
+        pgwhatif_warning(psprintf("%s: estimated heap pages from row count and width.", name));
+    }
+    {
+        HeapTuple prototype = SearchSysCache1(TYPEOID, ObjectIdGetDatum(RECORDOID));
+        FormData_pg_type type = *((Form_pg_type)GETSTRUCT(prototype));
+        type.oid = next_oid++;
+        namestrcpy(&type.typname, name);
+        type.typnamespace = nsp;
+        type.typowner = BOOTSTRAP_SUPERUSERID;
+        type.typtype = TYPTYPE_COMPOSITE;
+        type.typcategory = TYPCATEGORY_COMPOSITE;
+        type.typrelid = row.oid;
+        type.typarray = InvalidOid;
+        pgwhatif_catalog_fixed(TypeRelationId, Anum_pg_type_typcollation, &type, sizeof(type));
+        row.reltype = attrs->tdtypeid = type.oid;
+        ReleaseSysCache(prototype);
+    }
+    row.relpages = pgwhatif_number(spec, "catalog_pages", Min(pages, INT_MAX), 0, INT_MAX);
+    row.reltuples = pgwhatif_number(spec, "catalog_tuples", rows, -1, 1e18);
+    row.relallvisible = pgwhatif_number(spec, "all_visible_pages", 0, 0, INT_MAX);
+    tuple = pgwhatif_catalog_fixed(RelationRelationId, Anum_pg_class_relminmxid, &row, sizeof(row));
+    rel = descriptor(row.oid, (Form_pg_class)GETSTRUCT(tuple), attrs);
+    entry = relation_entry(row.oid, HASH_FIND);
+    entry->rows = rows;
+    entry->pages = pages;
+    entry->visible = Min(row.relallvisible, pages);
+    entry->use_catalog_density =
+        pgwhatif_field(spec, "catalog_tuples") && pgwhatif_field(spec, "catalog_pages");
+    return rel;
+}
+
+BlockNumber pgwhatif_physical_pages(Relation rel)
+{
+    SnapshotRelation *entry = relation_entry(RelationGetRelid(rel), HASH_FIND);
+    if (!entry)
+        elog(ERROR, "no size for snapshot relation %u", RelationGetRelid(rel));
+    return entry->pages;
+}
+
+BlockNumber pgwhatif_index_pages(Relation rel)
+{
+    return pgwhatif_physical_pages(rel);
+}
+
+bool pgwhatif_size(Relation rel, BlockNumber *pages, double *rows, double *visible)
+{
+    SnapshotRelation *entry = relation_entry(RelationGetRelid(rel), HASH_FIND);
+    if (!entry)
+        elog(ERROR, "missing relation size");
+    if (entry->use_catalog_density)
+        return false;
+    *pages = entry->pages;
+    *rows = entry->rows;
+    *visible = *pages ? entry->visible / *pages : 0;
+    return true;
+}
+
+void pgwhatif_index_height(IndexOptInfo *index)
+{
+    SnapshotRelation *entry = relation_entry(index->indexoid, HASH_FIND);
+    if (entry && index->tree_height >= 0)
+        index->tree_height = entry->height;
+}
+
+int pgwhatif_tree_height(Relation rel)
+{
+    SnapshotRelation *entry = relation_entry(RelationGetRelid(rel), HASH_FIND);
+    return entry ? entry->height : -1;
+}
+
+static void child_indexes(Relation parent, IndexStmt *source, const char *sql)
+{
+    PartitionDesc desc = parent->rd_partdesc;
+    for (int i = 0; i < desc->nparts; i++) {
+        Relation child = pgwhatif_model_open(desc->oids[i], false);
+        IndexStmt *stmt = copyObject(source);
+        ListCell *lc;
+        bool whole = false;
+#if PG_VERSION_NUM >= 160000
+        AttrMap *map = build_attrmap_by_name(child->rd_att, parent->rd_att, false);
+#else
+        AttrMap *map = build_attrmap_by_name(child->rd_att, parent->rd_att);
+#endif
+        CHECK_FOR_INTERRUPTS();
+        stmt->relation = makeRangeVar(get_namespace_name(child->rd_rel->relnamespace),
+                                      pstrdup(RelationGetRelationName(child)), -1);
+        stmt->relation->inh = true;
+        stmt->idxname = pgwhatif_child_index_name(stmt, child->rd_rel->relnamespace);
+        foreach (lc, stmt->indexParams) {
+            IndexElem *key = lfirst_node(IndexElem, lc);
+            key->expr = map_variable_attnos(key->expr, 1, 0, map, InvalidOid, &whole);
+            if (whole)
+                elog(ERROR, "cannot map a whole-row index expression to a partition");
+        }
+        stmt->whereClause = map_variable_attnos(stmt->whereClause, 1, 0, map, InvalidOid, &whole);
+        if (whole)
+            elog(ERROR, "cannot map a whole-row index predicate to a partition");
+        pgwhatif_snapshot_index(stmt, NULL, sql, true);
+    }
+}
+
+void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *sql, bool cascade)
+{
+    Oid nsp = get_namespace_oid(stmt->relation->schemaname, false);
+    Oid heap_oid = get_relname_relid(stmt->relation->relname, nsp);
+    Oid am = get_index_am_oid(stmt->accessMethod, false);
+    const IndexAmRoutine *routine = GetIndexAmRoutineByAmId(am, false);
+    Relation heap, index;
+    IndexInfo *info = makeNode(IndexInfo);
+    FormData_pg_class row = {0};
+    Oid types[INDEX_MAX_KEYS] = {0}, classes[INDEX_MAX_KEYS] = {0};
+    Datum options[INDEX_MAX_KEYS] = {0}, values[Natts_pg_index] = {0};
+    bool nulls[Natts_pg_index] = {0};
+    int nkeys = list_length(stmt->indexParams);
+    int natts = nkeys + list_length(stmt->indexIncludingParams);
+    List *elems;
+    ListCell *lc;
+    HeapTuple tuple;
+    TupleDesc attrs;
+    SnapshotRelation *entry;
+    double rows, pages;
+    int i = 0;
+    check_stack_depth();
+    if (!OidIsValid(heap_oid) || !relation_entry(heap_oid, HASH_FIND))
+        elog(ERROR, "index %s targets a table outside the supplied snapshot", stmt->idxname);
+    if (OidIsValid(get_relname_relid(stmt->idxname, nsp)))
+        elog(ERROR, "duplicate relation or index %s", stmt->idxname);
+    if (nkeys < 1 || natts > INDEX_MAX_KEYS || (nkeys > 1 && !routine->amcanmulticol) ||
+        (natts != nkeys && !routine->amcaninclude) || (stmt->unique && !routine->amcanunique))
+        elog(ERROR, "unsupported index key definition for %s", stmt->accessMethod);
+    heap = pgwhatif_model_open(heap_oid, false);
+    if (heap->rd_rel->relkind != RELKIND_RELATION &&
+        heap->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
+        elog(ERROR, "index target must be a snapshot table");
+    stmt = transformIndexStmt(heap_oid, stmt, sql);
+    row.oid = next_oid++;
+    namestrcpy(&row.relname, stmt->idxname);
+    row.relam = am;
+    row.relkind = heap->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? RELKIND_PARTITIONED_INDEX
+                                                                     : RELKIND_INDEX;
+    row.relpersistence = RELPERSISTENCE_PERMANENT;
+    row.relnamespace = nsp;
+    row.relowner = BOOTSTRAP_SUPERUSERID;
+    row.relnatts = natts;
+    rows = pgwhatif_number(spec, "rows", relation_entry(heap_oid, HASH_FIND)->rows, 0, 1e18);
+    pages = pgwhatif_number(spec, "pages", -1, 0, MaxBlockNumber);
+    if (pages < 0) {
+        pages = Min(MaxBlockNumber, Max(1, ceil(rows / 256.0)));
+        pgwhatif_warning(
+            psprintf("%s: index size estimated at 256 entries per page.", stmt->idxname));
+    }
+    if (stmt->whereClause && !pgwhatif_field(spec, "rows"))
+        pgwhatif_warning(
+            psprintf("%s: partial index size uses the full table row estimate.", stmt->idxname));
+    row.relpages = Min(INT_MAX, pages);
+    row.reltuples = rows;
+    tuple = pgwhatif_catalog_fixed(RelationRelationId, Anum_pg_class_relminmxid, &row, sizeof(row));
+    attrs = CreateTemplateTupleDesc(natts);
+    index = descriptor(row.oid, (Form_pg_class)GETSTRUCT(tuple), attrs);
+    entry = relation_entry(row.oid, HASH_FIND);
+    entry->rows = rows;
+    entry->pages = pages;
+    entry->height = pgwhatif_number(spec, "tree_height",
+                                    pages <= 2 ? 0 : ceil(log(pages - 1) / log(256)), 0, 64);
+    index->rd_indexcxt = CurrentMemoryContext;
+#if PG_VERSION_NUM >= 190000
+    index->rd_indam = routine;
+#else
+    index->rd_indam = (IndexAmRoutine *)routine;
+#endif
+    index->rd_opfamily = palloc0(nkeys * sizeof(Oid));
+    index->rd_opcintype = palloc0(nkeys * sizeof(Oid));
+    index->rd_indcollation = palloc0(natts * sizeof(Oid));
+    index->rd_indoption = palloc0(natts * sizeof(int16));
+    index->rd_opcoptions = palloc0(natts * sizeof(bytea *));
+    index->rd_support = palloc0(natts * routine->amsupport * sizeof(RegProcedure));
+    index->rd_supportinfo = palloc0(natts * routine->amsupport * sizeof(FmgrInfo));
+    info->ii_NumIndexAttrs = natts;
+    info->ii_NumIndexKeyAttrs = nkeys;
+    info->ii_Unique = stmt->unique;
+    pgwhatif_index_attributes(info, stmt, heap, am, routine->amcanorder, types,
+                              index->rd_indcollation, classes, options, index->rd_indoption);
+    if (cascade && heap->rd_rel->relkind == RELKIND_PARTITIONED_TABLE && stmt->unique) {
+        PartitionKey key = RelationGetPartitionKey(heap);
+        for (int k = 0; k < key->partnatts; k++) {
+            int j;
+            for (j = 0; j < nkeys; j++)
+                if (info->ii_IndexAttrNumbers[j] == key->partattrs[k] &&
+                    index->rd_indcollation[j] == key->partcollation[k])
+                    break;
+            if (j == nkeys)
+                elog(ERROR, "a unique index on a partitioned table must include the partition key");
+        }
+    }
+    elems = list_concat_copy(stmt->indexParams, stmt->indexIncludingParams);
+    foreach (lc, elems) {
+        IndexElem *elem = lfirst_node(IndexElem, lc);
+        Form_pg_attribute attr;
+        const char *name = elem->indexcolname ? elem->indexcolname : elem->name;
+        if (info->ii_IndexAttrNumbers[i] < 0)
+            elog(ERROR, "system columns cannot be indexed");
+        TupleDescInitEntry(attrs, i + 1, name ? name : "expr", types[i], -1, 0);
+        attr = TupleDescAttr(attrs, i);
+        attr->attrelid = row.oid;
+        attr->attcollation = index->rd_indcollation[i];
+        pgwhatif_catalog_fixed(AttributeRelationId, Anum_pg_attribute_attcollation, attr,
+                               ATTRIBUTE_FIXED_PART_SIZE);
+        if (i < nkeys) {
+            Oid family = index->rd_opfamily[i] = get_opclass_family(classes[i]);
+            Oid type = index->rd_opcintype[i] = get_opclass_input_type(classes[i]);
+            int k;
+            for (k = 0; k < routine->amsupport; k++)
+                index->rd_support[i * routine->amsupport + k] =
+                    get_opfamily_proc(family, type, type, k + 1);
+        }
+        i++;
+    }
+#if PG_VERSION_NUM >= 190000
+    TupleDescFinalize(attrs);
+#endif
+    values[Anum_pg_index_indexrelid - 1] = row.oid;
+    values[Anum_pg_index_indrelid - 1] = heap_oid;
+    values[Anum_pg_index_indnatts - 1] = natts;
+    values[Anum_pg_index_indnkeyatts - 1] = nkeys;
+    values[Anum_pg_index_indisunique - 1] = stmt->unique;
+#if PG_VERSION_NUM >= 150000
+    values[Anum_pg_index_indnullsnotdistinct - 1] = stmt->nulls_not_distinct;
+#endif
+    values[Anum_pg_index_indimmediate - 1] = true;
+    values[Anum_pg_index_indisvalid - 1] = true;
+    values[Anum_pg_index_indisready - 1] = true;
+    values[Anum_pg_index_indislive - 1] = true;
+    values[Anum_pg_index_indkey - 1] =
+        PointerGetDatum(buildint2vector(info->ii_IndexAttrNumbers, natts));
+    values[Anum_pg_index_indcollation - 1] =
+        PointerGetDatum(buildoidvector(index->rd_indcollation, nkeys));
+    values[Anum_pg_index_indclass - 1] = PointerGetDatum(buildoidvector(classes, nkeys));
+    values[Anum_pg_index_indoption - 1] =
+        PointerGetDatum(buildint2vector(index->rd_indoption, nkeys));
+    nulls[Anum_pg_index_indexprs - 1] = nulls[Anum_pg_index_indpred - 1] = true;
+    index->rd_indextuple = pgwhatif_catalog_insert(IndexRelationId, values, nulls);
+    index->rd_index = (Form_pg_index)GETSTRUCT(index->rd_indextuple);
+    i = 0;
+    foreach (lc, stmt->indexParams) {
+        IndexElem *elem = lfirst_node(IndexElem, lc);
+        if (elem->opclassopts) {
+            Datum opts = transformRelOptions(0, elem->opclassopts, NULL, NULL, false, false);
+            index->rd_opcoptions[i] = index_opclass_options(index, i + 1, opts, true);
+        }
+        i++;
+    }
+    if (stmt->options) {
+        Datum opts = transformRelOptions(0, stmt->options, NULL, NULL, false, false);
+        index->rd_options = index_reloptions(routine->amoptions, opts, true);
+    }
+    index->rd_indexprs = (List *)eval_const_expressions(NULL, (Node *)info->ii_Expressions);
+    if (stmt->whereClause)
+        index->rd_indpred = make_ands_implicit(
+            canonicalize_qual((Expr *)eval_const_expressions(NULL, stmt->whereClause), false));
+    heap->rd_indexlist = lappend_oid(heap->rd_indexlist, row.oid);
+    heap->rd_rel->relhasindex = true;
+    if (cascade && heap->rd_rel->relkind == RELKIND_PARTITIONED_TABLE && stmt->relation->inh) {
+        if (pgwhatif_field(spec, "pages") || pgwhatif_field(spec, "rows") ||
+            pgwhatif_field(spec, "tree_height"))
+            elog(ERROR, "specify hypothetical index sizes on individual partitions");
+        child_indexes(heap, stmt, sql);
+    }
+}
+
+Relation pgwhatif_snapshot_lookup(JsonbContainer *spec, const char *schema, const char *name)
+{
+    Oid nsp = get_namespace_oid(identifier(spec, schema, "public"), false);
+    Oid oid = get_relname_relid(identifier(spec, name, NULL), nsp);
+    if (!OidIsValid(oid) || oid < FIRST_SNAPSHOT_OID)
+        elog(ERROR, "referenced table is unavailable in the snapshot");
+    return pgwhatif_model_open(oid, false);
+}
+
+void pgwhatif_foreign_keys(JsonbContainer *spec)
+{
+    ListCell *lc;
+    Relation from = pgwhatif_snapshot_lookup(spec, "schema", "name");
+    foreach (lc, pgwhatif_items(spec, "foreign_keys")) {
+        JsonbContainer *fk = pgwhatif_object(lfirst(lc));
+        Relation to = pgwhatif_snapshot_lookup(fk, "ref_schema", "ref_relation");
+        List *src = pgwhatif_items(fk, "columns"), *dst = pgwhatif_items(fk, "ref_columns");
+        ForeignKeyCacheInfo *info = makeNode(ForeignKeyCacheInfo);
+        ListCell *idx;
+        bool matched = false;
+        int i;
+        if (!src || list_length(src) != list_length(dst) || list_length(src) > INDEX_MAX_KEYS)
+            elog(ERROR, "invalid foreign key column list");
+        info->conoid = next_oid++;
+        info->conrelid = from->rd_id;
+        info->confrelid = to->rd_id;
+        info->nkeys = list_length(src);
+#if PG_VERSION_NUM >= 180000
+        info->conenforced = true;
+#endif
+        for (i = 0; i < info->nkeys; i++) {
+            info->conkey[i] = get_attnum(from->rd_id, pgwhatif_string_value(list_nth(src, i)));
+            info->confkey[i] = get_attnum(to->rd_id, pgwhatif_string_value(list_nth(dst, i)));
+            if (info->conkey[i] <= 0 || info->confkey[i] <= 0)
+                elog(ERROR, "unknown foreign key column");
+        }
+        foreach (idx, to->rd_indexlist) {
+            Relation index = pgwhatif_model_open(lfirst_oid(idx), false);
+            Form_pg_index form = index->rd_index;
+            if (!form->indisunique || index->rd_indpred || form->indnkeyatts != info->nkeys)
+                continue;
+            for (i = 0; i < info->nkeys; i++) {
+                int j;
+                Oid fk_type = TupleDescAttr(from->rd_att, info->conkey[i] - 1)->atttypid;
+                for (j = 0; j < info->nkeys && form->indkey.values[j] != info->confkey[i]; j++)
+                    ;
+                if (j == info->nkeys)
+                    break;
+                info->conpfeqop[i] = get_opfamily_member(
+                    index->rd_opfamily[j], index->rd_opcintype[j], fk_type, BTEqualStrategyNumber);
+                if (!OidIsValid(info->conpfeqop[i]))
+                    break;
+            }
+            if (i == info->nkeys) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched)
+            elog(ERROR, "no matching unique index for the foreign key");
+        from->rd_fkeylist = lappend(from->rd_fkeylist, info);
+    }
+}
+
+double pgwhatif_brin_pages_per_range(Oid oid)
+{
+    Relation rel = pgwhatif_model_open(oid, false);
+    return BrinGetPagesPerRange(rel);
+}

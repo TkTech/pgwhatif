@@ -1,0 +1,9 @@
+Checks: >
+  -*,
+  clang-analyzer-core.*,
+  bugprone-sizeof-expression,
+  bugprone-suspicious-memset-usage,
+  bugprone-incorrect-roundings,
+  bugprone-misplaced-widening-cast
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(^|/)(include|native)/[^/]+[.]h$'

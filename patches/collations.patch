@@ -1,0 +1,27 @@
+--- a/src/backend/utils/adt/pg_locale.c
++++ b/src/backend/utils/adt/pg_locale.c
+@@ -52,4 +52,5 @@
+ 
+ #include "postgres.h"
++#include "catalog_memory.h"
+ 
+ #include <time.h>
+@@ -1471,3 +1472,12 @@ pg_newlocale_from_collation
+ pg_newlocale_from_collation(Oid collid)
+ {
++#ifdef PGWHATIF_STANDALONE
++	if (!pgwhatif_c_collation(collid))
++		elog(ERROR, "collation %u is not included in the snapshot", collid);
++#if PG_VERSION_NUM >= 180000
++	return &c_locale;
++#else
++	return (pg_locale_t) 0;
++#endif
++#else
+ 	collation_cache_entry *cache_entry;
+@@ -1639,4 +1649,5 @@ pg_newlocale_from_collation
+ 
+ 	return cache_entry->locale;
++#endif
+ }
+ 

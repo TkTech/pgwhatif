@@ -1,0 +1,9 @@
+--- a/src/backend/optimizer/plan/planner.c
++++ b/src/backend/optimizer/plan/planner.c
+@@ -336,5 +336,5 @@
+ 	 */
+ 	if ((cursorOptions & CURSOR_OPT_PARALLEL_OK) != 0 &&
+-		IsUnderPostmaster &&
++		/* Cost parallel paths without launching workers. */
+ 		parse->commandType == CMD_SELECT &&
+ 		!parse->hasModifyingCTE &&

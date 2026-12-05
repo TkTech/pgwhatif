@@ -1,0 +1,102 @@
+--- a/src/backend/access/index/genam.c
++++ b/src/backend/access/index/genam.c
+@@ -19,4 +19,5 @@
+ 
+ #include "postgres.h"
++#include "catalog_memory.h"
+ 
+ #include "access/genam.h"
+@@ -388,4 +389,7 @@ systable_beginscan
+ 				   int nkeys, ScanKey key)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return pgwhatif_catalog_scan(RelationGetRelid(heapRelation), nkeys, key);
++#else
+ 	SysScanDesc sysscan;
+ 	Relation	irel;
+@@ -467,6 +471,7 @@ systable_beginscan
+ 
+ 	return sysscan;
++#endif
+ }
+ 
+ /*
+  * HandleConcurrentAbort - Handle concurrent abort of the CheckXidAlive.
+@@ -503,45 +508,5 @@ systable_getnext
+ systable_getnext(SysScanDesc sysscan)
+ {
+-	HeapTuple	htup = NULL;
+-
+-	if (sysscan->irel)
+-	{
+-		if (index_getnext_slot(sysscan->iscan, ForwardScanDirection, sysscan->slot))
+-		{
+-			bool		shouldFree;
+-
+-			htup = ExecFetchSlotHeapTuple(sysscan->slot, false, &shouldFree);
+-			Assert(!shouldFree);
+-
+-			/*
+-			 * We currently don't need to support lossy index operators for
+-			 * any system catalog scan.  It could be done here, using the scan
+-			 * keys to drive the operator calls, if we arranged to save the
+-			 * heap attnums during systable_beginscan(); this is practical
+-			 * because we still wouldn't need to support indexes on
+-			 * expressions.
+-			 */
+-			if (sysscan->iscan->xs_recheck)
+-				elog(ERROR, "system catalog scans with lossy index conditions are not implemented");
+-		}
+-	}
+-	else
+-	{
+-		if (table_scan_getnextslot(sysscan->scan, ForwardScanDirection, sysscan->slot))
+-		{
+-			bool		shouldFree;
+-
+-			htup = ExecFetchSlotHeapTuple(sysscan->slot, false, &shouldFree);
+-			Assert(!shouldFree);
+-		}
+-	}
+-
+-	/*
+-	 * Handle the concurrent abort while fetching the catalog tuple during
+-	 * logical streaming of a transaction.
+-	 */
+-	HandleConcurrentAbort();
+-
+-	return htup;
++	return pgwhatif_catalog_next(sysscan);
+ }
+ 
+@@ -596,29 +561,5 @@ systable_endscan
+ systable_endscan(SysScanDesc sysscan)
+ {
+-	if (sysscan->slot)
+-	{
+-		ExecDropSingleTupleTableSlot(sysscan->slot);
+-		sysscan->slot = NULL;
+-	}
+-
+-	if (sysscan->irel)
+-	{
+-		index_endscan(sysscan->iscan);
+-		index_close(sysscan->irel, AccessShareLock);
+-	}
+-	else
+-		table_endscan(sysscan->scan);
+-
+-	if (sysscan->snapshot)
+-		UnregisterSnapshot(sysscan->snapshot);
+-
+-	/*
+-	 * Reset the bsysscan flag at the end of the systable scan.  See detailed
+-	 * comments in xact.c where these variables are declared.
+-	 */
+-	if (TransactionIdIsValid(CheckXidAlive))
+-		bsysscan = false;
+-
+-	pfree(sysscan);
++	pfree(sysscan);
+ }
+ 

@@ -1,0 +1,43 @@
+--- a/src/backend/utils/cache/syscache.c
++++ b/src/backend/utils/cache/syscache.c
+@@ -20,4 +20,5 @@
+  */
+ #include "postgres.h"
++#include "catalog_memory.h"
+ 
+ #include "access/htup_details.h"
+@@ -1127,3 +1128,6 @@ SearchSysCache
+  *	CAUTION: The tuple that is returned must NOT be freed by the caller!
+  */
++#ifdef PGWHATIF_STANDALONE
++#include "syscache_lookup.inc"
++#else
+ HeapTuple
+@@ -1193,4 +1197,5 @@ ReleaseSysCache
+ 	ReleaseCatCache(tuple);
+ }
++#endif
+ 
+ /*
+@@ -1519,3 +1524,4 @@ SysCacheGetAttr
+  * a different cache for the same catalog the tuple was fetched from.
+  */
++#ifndef PGWHATIF_STANDALONE
+ Datum
+@@ -1543,4 +1549,5 @@ SysCacheGetAttr
+ 						isNull);
+ }
++#endif
+ 
+ /*
+@@ -1554,3 +1561,4 @@ GetSysCacheHashValue
+  * catcache code that need to be able to compute the hash values.
+  */
++#ifndef PGWHATIF_STANDALONE
+ uint32
+@@ -1582,4 +1590,5 @@ SearchSysCacheList
+ 							  key1, key2, key3);
+ }
++#endif
+ 
+ /*

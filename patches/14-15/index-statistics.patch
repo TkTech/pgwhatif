@@ -1,0 +1,17 @@
+--- a/src/backend/optimizer/util/plancat.c
++++ b/src/backend/optimizer/util/plancat.c
+@@ -291,6 +291,5 @@
+ 			info->amcanparallel = amroutine->amcanparallel;
+ 			info->amhasgettuple = (amroutine->amgettuple != NULL);
+-			info->amhasgetbitmap = amroutine->amgetbitmap != NULL &&
+-				relation->rd_tableam->scan_bitmap_next_block != NULL;
++			info->amhasgetbitmap = amroutine->amgetbitmap != NULL;
+ 			info->amcanmarkpos = (amroutine->ammarkpos != NULL &&
+ 								  amroutine->amrestrpos != NULL);
+@@ -434,5 +433,5 @@
+ 			{
+ 				/* For btrees, get tree height while we have the index open */
+-				info->tree_height = _bt_getrootheight(indexRelation);
++				info->tree_height = pgwhatif_tree_height(indexRelation);
+ 			}
+ 			else

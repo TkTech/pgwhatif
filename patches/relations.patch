@@ -1,0 +1,38 @@
+--- a/src/backend/utils/cache/relcache.c
++++ b/src/backend/utils/cache/relcache.c
+@@ -26,4 +26,5 @@
+  */
+ #include "postgres.h"
++#include "catalog_memory.h"
+ 
+ #include <sys/file.h>
+@@ -2118,4 +2119,7 @@ RelationIdGetRelation
+ RelationIdGetRelation(Oid relationId)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return pgwhatif_model_open(relationId, true);
++#else
+ 	Relation	rd;
+ 
+@@ -2172,4 +2176,5 @@ RelationIdGetRelation
+ 		RelationIncrementReferenceCount(rd);
+ 	return rd;
++#endif
+ }
+ 
+@@ -2203,4 +2208,7 @@ RelationDecrementReferenceCount
+ RelationDecrementReferenceCount(Relation rel)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return;
++#endif
+ 	Assert(rel->rd_refcnt > 0);
+ 	rel->rd_refcnt -= 1;
+@@ -2223,4 +2231,7 @@ RelationClose
+ RelationClose(Relation relation)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return;
++#endif
+ 	/* Note: no locking manipulations needed */
+ 	RelationDecrementReferenceCount(relation);

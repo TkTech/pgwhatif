@@ -1,0 +1,38 @@
+--- a/src/backend/utils/adt/pg_locale.c
++++ b/src/backend/utils/adt/pg_locale.c
+@@ -1324,4 +1324,11 @@ lc_collate_is_c
+ lc_collate_is_c(Oid collation)
+ {
++#ifdef PGWHATIF_STANDALONE
++	if (!OidIsValid(collation))
++		return false;
++	if (!pgwhatif_c_collation(collation))
++		elog(ERROR, "collation %u is not included in the snapshot", collation);
++	return true;
++#else
+ 	/*
+ 	 * If we're asked about "collation 0", return false, so that the code will
+@@ -1366,4 +1373,5 @@ lc_collate_is_c
+ 	 */
+ 	return (lookup_collation_cache(collation, true))->collate_is_c;
++#endif
+ }
+ 
+@@ -1374,4 +1382,11 @@ lc_ctype_is_c
+ lc_ctype_is_c(Oid collation)
+ {
++#ifdef PGWHATIF_STANDALONE
++	if (!OidIsValid(collation))
++		return false;
++	if (!pgwhatif_c_collation(collation))
++		elog(ERROR, "collation %u is not included in the snapshot", collation);
++	return true;
++#else
+ 	/*
+ 	 * If we're asked about "collation 0", return false, so that the code will
+@@ -1416,4 +1431,5 @@ lc_ctype_is_c
+ 	 */
+ 	return (lookup_collation_cache(collation, true))->ctype_is_c;
++#endif
+ }
+ 

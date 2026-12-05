@@ -1,0 +1,11 @@
+include README.md Makefile uv.lock .clang-format .clang-tidy
+recursive-include native *.c *.h *.inc *.map
+recursive-include patches *.patch
+recursive-include tools *.py *.c *.sh
+recursive-include web *.mjs
+recursive-exclude pgwhatif/engines *
+recursive-include include *.h
+recursive-include tests *.py *.mjs
+include Dockerfile.web .dockerignore
+include pgwhatif/py.typed pgwhatif/versions.json
+recursive-include scripts *.py *.sh

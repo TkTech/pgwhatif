@@ -1,0 +1,31 @@
+#ifndef PGWHATIF_SNAPSHOT_H
+#define PGWHATIF_SNAPSHOT_H
+#include "utils/jsonb.h"
+#include "nodes/plannodes.h"
+#include "utils/rel.h"
+
+extern JsonbContainer *pgwhatif_object(JsonbValue *value);
+extern JsonbValue *pgwhatif_field(JsonbContainer *obj, const char *key);
+extern char *pgwhatif_string_value(JsonbValue *value);
+extern char *pgwhatif_string_field(JsonbContainer *obj, const char *key, const char *fallback);
+extern double pgwhatif_number(JsonbContainer *obj, const char *key, double fallback, double low,
+                              double high);
+extern bool pgwhatif_flag(JsonbContainer *obj, const char *key, bool fallback);
+extern List *pgwhatif_items(JsonbContainer *obj, const char *key);
+extern void pgwhatif_warning(const char *message);
+extern void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *sql,
+                                    bool cascade);
+extern IndexStmt *pgwhatif_index_statement(const char *sql);
+extern Relation pgwhatif_snapshot_table(JsonbContainer *table);
+extern void pgwhatif_partitions_reset(void);
+extern void pgwhatif_partition_key(Relation rel, JsonbContainer *spec);
+extern void pgwhatif_attach(Relation rel, JsonbContainer *spec);
+extern void pgwhatif_finish_partitions(void);
+extern void pgwhatif_foreign_keys(JsonbContainer *spec);
+extern Relation pgwhatif_snapshot_lookup(JsonbContainer *spec, const char *schema,
+                                         const char *name);
+extern void pgwhatif_settings(JsonbContainer *snapshot);
+extern void pgwhatif_snapshot_reset(void);
+extern Oid pgwhatif_type(const char *spec, int32 *typmod);
+extern char *pgwhatif_explain(PlannedStmt *planned);
+#endif

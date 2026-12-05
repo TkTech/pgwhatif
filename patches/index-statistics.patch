@@ -1,0 +1,78 @@
+--- a/src/backend/access/spgist/spgscan.c
++++ b/src/backend/access/spgist/spgscan.c
+@@ -1085,13 +1085,13 @@
+ spgcanreturn(Relation index, int attno)
+ {
+-	SpGistCache *cache;
+-
+-	/* INCLUDE attributes can always be fetched for index-only scans */
+-	if (attno > 1)
+-		return true;
+-
+-	/* We can do it if the opclass config function says so */
+-	cache = spgGetCache(index);
+-
+-	return cache->config.canReturnData;
++	spgConfigIn input;
++	spgConfigOut result = {0};
++
++	if (attno > 1)
++		return true;
++	input.attType = TupleDescAttr(index->rd_att, 0)->atttypid;
++	FunctionCall2Coll(index_getprocinfo(index, 1, SPGIST_CONFIG_PROC),
++					  index->rd_indcollation[0], PointerGetDatum(&input),
++					  PointerGetDatum(&result));
++	return result.canReturnData;
+ }
+--- a/src/backend/commands/indexcmds.c
++++ b/src/backend/commands/indexcmds.c
+@@ -4475,2 +4475,4 @@
+ 	LWLockRelease(ProcArrayLock);
+ }
++
++#include "index_attributes.inc"
+--- a/src/backend/optimizer/util/plancat.c
++++ b/src/backend/optimizer/util/plancat.c
+@@ -408,4 +408,4 @@
+ 			info->immediate = index->indimmediate;
+-			info->hypothetical = false;
++			info->hypothetical = true;
+ 
+ 			/*
+--- a/src/backend/utils/adt/selfuncs.c
++++ b/src/backend/utils/adt/selfuncs.c
+@@ -94,4 +94,5 @@
+ 
+ #include "postgres.h"
++#include "pgwhatif.h"
+ 
+ #include <ctype.h>
+@@ -7868,7 +7869,7 @@
+ 		 */
+ 		indexRanges = Max(ceil((double) baserel->pages /
+-							   BRIN_DEFAULT_PAGES_PER_RANGE), 1.0);
+-
+-		statsData.pagesPerRange = BRIN_DEFAULT_PAGES_PER_RANGE;
++							   pgwhatif_brin_pages_per_range(index->indexoid)), 1.0);
++
++		statsData.pagesPerRange = pgwhatif_brin_pages_per_range(index->indexoid);
+ 		statsData.revmapNumPages = (indexRanges / REVMAP_PAGE_MAXITEMS) + 1;
+ 	}
+--- a/src/backend/utils/cache/spccache.c
++++ b/src/backend/utils/cache/spccache.c
+@@ -106,4 +106,9 @@ get_tablespace
+ get_tablespace(Oid spcid)
+ {
++#ifdef PGWHATIF_STANDALONE
++	static TableSpaceCacheEntry defaults;
++
++	return &defaults;
++#else
+ 	TableSpaceCacheEntry *spc;
+ 	HeapTuple	tp;
+@@ -168,4 +173,5 @@ get_tablespace
+ 	spc->opts = opts;
+ 	return spc;
++#endif
+ }
+ 

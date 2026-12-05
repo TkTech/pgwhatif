@@ -1,0 +1,9 @@
+--- a/src/backend/utils/cache/syscache.c
++++ b/src/backend/utils/cache/syscache.c
+@@ -1250,5 +1250,5 @@
+ 			 "unexpected null value in cached tuple for catalog %s column %s",
+ 			 get_rel_name(cacheinfo[cacheId].reloid),
+-			 NameStr(TupleDescAttr(SysCache[cacheId]->cc_tupdesc, attributeNumber - 1)->attname));
++			 NameStr(TupleDescAttr(pgwhatif_catalog_desc(cacheinfo[cacheId].reloid), attributeNumber - 1)->attname));
+ 	}
+ 

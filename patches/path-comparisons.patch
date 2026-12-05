@@ -1,0 +1,16 @@
+--- a/src/backend/optimizer/util/pathnode.c
++++ b/src/backend/optimizer/util/pathnode.c
+@@ -620,4 +620,6 @@
+ 		 * Remove current element from pathlist if dominated by new.
+ 		 */
++		if (remove_old || !accept_new)
++			pgwhatif_comparison(new_path, old_path, remove_old, false);
+ 		if (remove_old)
+ 		{
+@@ -860,4 +862,6 @@
+ 		 * Remove current element from partial_pathlist if dominated by new.
+ 		 */
++		if (remove_old || !accept_new)
++			pgwhatif_comparison(new_path, old_path, remove_old, true);
+ 		if (remove_old)
+ 		{

@@ -1,0 +1,83 @@
+--- a/src/backend/access/transam/xact.c
++++ b/src/backend/access/transam/xact.c
+@@ -17,4 +17,5 @@
+ 
+ #include "postgres.h"
++#include "catalog_memory.h"
+ 
+ #include <time.h>
+@@ -799,5 +800,5 @@ GetCurrentTransactionStartTimestamp
+ GetCurrentTransactionStartTimestamp(void)
+ {
+-	return xactStartTimestamp;
++	return pgwhatif_snapshot_time();
+ }
+ 
+@@ -808,5 +809,5 @@ GetCurrentStatementStartTimestamp
+ GetCurrentStatementStartTimestamp(void)
+ {
+-	return stmtStartTimestamp;
++	return pgwhatif_snapshot_time();
+ }
+ 
+--- a/src/backend/jit/jit.c
++++ b/src/backend/jit/jit.c
+@@ -153,29 +153,5 @@ jit_compile_expr
+ jit_compile_expr(struct ExprState *state)
+ {
+-	/*
+-	 * We can easily create a one-off context for functions without an
+-	 * associated PlanState (and thus EState). But because there's no executor
+-	 * shutdown callback that could deallocate the created function, they'd
+-	 * live to the end of the transactions, where they'd be cleaned up by the
+-	 * resowner machinery. That can lead to a noticeable amount of memory
+-	 * usage, and worse, trigger some quadratic behaviour in gdb. Therefore,
+-	 * at least for now, don't create a JITed function in those circumstances.
+-	 */
+-	if (!state->parent)
+-		return false;
+-
+-	/* if no jitting should be performed at all */
+-	if (!(state->parent->state->es_jit_flags & PGJIT_PERFORM))
+-		return false;
+-
+-	/* or if expressions aren't JITed */
+-	if (!(state->parent->state->es_jit_flags & PGJIT_EXPR))
+-		return false;
+-
+-	/* this also takes !jit_enabled into account */
+-	if (provider_init())
+-		return provider.compile_expr(state);
+-
+-	return false;
++	return false;
+ }
+ 
+--- a/src/backend/tcop/postgres.c
++++ b/src/backend/tcop/postgres.c
+@@ -19,4 +19,5 @@
+ 
+ #include "postgres.h"
++#include "catalog_memory.h"
+ 
+ #include <fcntl.h>
+@@ -3135,4 +3136,8 @@ ProcessInterrupts
+ ProcessInterrupts(void)
+ {
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_checkpoint();
++	return;
++#endif
+ 	/* OK to accept any interrupts now? */
+ 	if (InterruptHoldoffCount != 0 || CritSectionCount != 0)
+--- a/src/backend/utils/activity/backend_status.c
++++ b/src/backend/utils/activity/backend_status.c
+@@ -632,5 +632,8 @@ pgstat_report_query_id
+ {
+ 	volatile PgBackendStatus *beentry = MyBEEntry;
++#ifdef PGWHATIF_STANDALONE
++	return;
++#endif
+ 
+ 	/*
+ 	 * if track_activities is disabled, st_query_id should already have been

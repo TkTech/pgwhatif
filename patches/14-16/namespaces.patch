@@ -1,0 +1,8 @@
+--- a/src/backend/catalog/namespace.c
++++ b/src/backend/catalog/namespace.c
+@@ -3968,4 +3968,5 @@ recomputeNamespacePath
+ 	list_free(namelist);
+ 	list_free(oidlist);
++#endif
+ }
+ 

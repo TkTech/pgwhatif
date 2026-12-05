@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pgwhatif"
+version = "0.1.0"
+description = "Experiment with PostgreSQL query plans in a private catalog"
+requires-python = ">=3.12"
+readme = "README.md"
+license = "BSD-3-Clause AND PostgreSQL"
+license-files = ["LICENSE.md"]
+
+[project.urls]
+Repository = "https://github.com/TkTech/pgwhatif"
+Issues = "https://github.com/TkTech/pgwhatif/issues"
+
+[dependency-groups]
+dev = ["bump2version==1.0.1", "mypy>=1.12", {include-group = "lint"}, {include-group = "test"}]
+lint = ["ruff==0.17.6", "clang-format==23.1.5", "clang-tidy==23.1.6"]
+test = ["pytest>=8.4,<10"]
+release = ["build", "cibuildwheel==4.3.5"]
+
+[tool.setuptools]
+packages = ["pgwhatif"]
+include-package-data = false
+
+[tool.cibuildwheel]
+build = ["cp312-manylinux_{x86_64,aarch64}", "cp312-macosx_{x86_64,arm64}"]
+archs = ["native"]
+test-groups = ["test"]
+test-command = "python -I -m pytest {package}/tests/test_planner.py {package}/tests/test_api.py"
+
+[tool.cibuildwheel.linux]
+before-all = "dnf install -y bison flex perl-core git clang llvm lld && useradd --create-home planner"
+before-build = "sh {package}/scripts/linux-wheel-engines.sh {package}"
+
+[tool.cibuildwheel.macos]
+before-all = [
+    'test -x "$(brew --prefix llvm@18)/bin/clang" || brew install llvm@18',
+    "brew install bison flex make",
+]
+before-build = "python {package}/tools/build.py native"
+
+[tool.cibuildwheel.macos.environment]
+MACOSX_DEPLOYMENT_TARGET = "14.0"
+PATH = """\
+$(brew --prefix llvm@18)/bin:\
+$(brew --prefix bison)/bin:\
+$(brew --prefix flex)/bin:\
+$(brew --prefix make)/libexec/gnubin:$PATH"""
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = [".build", "build", "dist", "engines"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tools"]
+addopts = "-ra --strict-markers"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true

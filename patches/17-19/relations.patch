@@ -1,0 +1,10 @@
+--- a/src/backend/utils/cache/relcache.c
++++ b/src/backend/utils/cache/relcache.c
+@@ -2232,4 +2232,7 @@ RelationIncrementReferenceCount
+ RelationIncrementReferenceCount(Relation rel)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return;
++#endif
+ 	ResourceOwnerEnlarge(CurrentResourceOwner);
+ 	rel->rd_refcnt += 1;

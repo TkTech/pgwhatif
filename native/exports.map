@@ -1,0 +1,4 @@
+{
+    global: pgwhatif_abi_version; pgwhatif_request; pgwhatif_free;
+    local: *;
+};

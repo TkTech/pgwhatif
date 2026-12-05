@@ -1,0 +1,103 @@
+name: Release pgwhatif
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+
+  pypi:
+    needs: build
+    if: github.repository == 'TkTech/pgwhatif'
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/pgwhatif/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: python-source
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: python-wheel-*
+          merge-multiple: true
+          path: dist
+      - name: Verify any files from a previous publish attempt
+        shell: python
+        run: |
+          import hashlib, json, os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          for platform in ("manylinux*x86_64", "manylinux*aarch64", "macosx*_x86_64", "macosx*_arm64"):
+              wheels = list(Path("dist").glob(f"pgwhatif-{version}-py3-none-{platform}.whl"))
+              if len(wheels) != 1:
+                  raise ValueError(f"Expected one {platform} wheel for {version}, found {wheels}")
+          try:
+              with urlopen(f"https://pypi.org/pypi/pgwhatif/{version}/json", timeout=30) as response:
+                  files = json.load(response)["urls"]
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              files = []
+          for entry in files:
+              path = Path("dist") / Path(entry["filename"]).name
+              if path.is_file():
+                  with path.open("rb") as stream:
+                      if hashlib.file_digest(stream, "sha256").hexdigest() != entry["digests"]["sha256"]:
+                          raise ValueError(f"PyPI already contains different bytes for {path.name}")
+                  path.unlink()
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        if: hashFiles('dist/*') != ''
+
+  npm:
+    needs: build
+    if: github.repository == 'TkTech/pgwhatif'
+    runs-on: ubuntu-24.04
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/pgwhatif
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: npm-package
+          path: dist
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Publish the tested tarball with trusted publishing
+        run: |
+          set -euo pipefail
+          tarball=(dist/*.tgz)
+          test "${#tarball[@]}" -eq 1
+          version=$(tar -xOf "${tarball[0]}" package/package.json | jq -er '.version')
+          code=$(curl --silent --show-error --output metadata.json --write-out '%{http_code}' "https://registry.npmjs.org/pgwhatif/$version")
+          case "$code" in
+            200)
+              digest=$(openssl dgst -sha512 -binary "${tarball[0]}" | openssl base64 -A)
+              test "sha512-$digest" = "$(jq -er '.dist.integrity' metadata.json)"
+              echo "The registry already contains this exact tarball."
+              ;;
+            404)
+              tag=latest
+              if [[ "$version" == *-* ]]; then tag=next; fi
+              npm publish "${tarball[0]}" --registry=https://registry.npmjs.org --ignore-scripts --access public --tag "$tag" --provenance
+              ;;
+            *) echo "npm registry returned HTTP $code" >&2; exit 1 ;;
+          esac

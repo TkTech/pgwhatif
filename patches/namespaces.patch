@@ -1,0 +1,30 @@
+--- a/src/backend/catalog/namespace.c
++++ b/src/backend/catalog/namespace.c
+@@ -19,4 +19,5 @@
+  */
+ #include "postgres.h"
++#include "catalog_memory.h"
+ 
+ #include "access/htup_details.h"
+@@ -2942,4 +2943,7 @@ LookupExplicitNamespace
+ LookupExplicitNamespace(const char *nspname, bool missing_ok)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return get_namespace_oid(nspname, missing_ok);
++#else
+ 	Oid			namespaceId;
+ 	AclResult	aclresult;
+@@ -2969,5 +2973,6 @@ LookupExplicitNamespace
+ 	InvokeNamespaceSearchHook(namespaceId, true);
+ 
+ 	return namespaceId;
++#endif
+ }
+ 
+@@ -3790,3 +3795,6 @@ recomputeNamespacePath
+ recomputeNamespacePath(void)
+ {
++#ifdef PGWHATIF_STANDALONE
++	activeSearchPath = pgwhatif_namespace_path();
++#else
+ 	Oid			roleid = GetUserId();
