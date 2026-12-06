@@ -72,7 +72,7 @@ jobs:
       - run: mkdir source && tar -xf archive/*.tar.gz -C source --strip-components=1
       - &stock-key
         name: Identify the PostgreSQL build
-        run: echo "PG_STOCK_KEY=pg-$RUNNER_OS-$RUNNER_ARCH-$ImageVersion-${{ hashFiles('source/pgwhatif/versions.json', 'source/pyproject.toml', 'source/tools/build.py', 'source/scripts/wheel-engines.sh') }}" >> "$GITHUB_ENV"
+        run: echo "PG_STOCK_KEY=pg-$RUNNER_OS-$RUNNER_ARCH-$ImageVersion-${{ hashFiles('source/pgwhatif/versions.json', 'source/cibuildwheel.toml', 'source/tools/build.py', 'source/scripts/wheel-engines.sh') }}" >> "$GITHUB_ENV"
       - name: Cache PostgreSQL installations and native engines
         id: postgres
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
@@ -98,7 +98,7 @@ jobs:
         env:
           CIBW_CONTAINER_ENGINE_LINUX: "docker; create_args: --volume ${{ github.workspace }}/pg-build:/project/.build"
           CIBW_BEFORE_BUILD: sh {package}/scripts/wheel-engines.sh {package} ${{ steps.postgres.outputs.cache-hit == 'true' && '--cached' || '' }}
-        run: python -m cibuildwheel --output-dir ../wheel .
+        run: python -m cibuildwheel --config-file '{package}/cibuildwheel.toml' --output-dir ../wheel .
       - name: Return the container's build files to the runner
         if: runner.os == 'Linux'
         run: sudo chown -R "$(id -u):$(id -g)" pg-build

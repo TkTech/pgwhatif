@@ -1,4 +1,4 @@
-include README.md Makefile uv.lock .clang-format .clang-tidy
+include README.md Makefile cibuildwheel.toml uv.lock .clang-format .clang-tidy
 recursive-include native *.c *.h *.inc *.map
 recursive-include patches *.patch
 recursive-include tools *.py *.c *.sh

@@ -64,7 +64,7 @@ wheel sdist:
 release-wheel:
 	@set -eu; scratch=$$(mktemp -d); trap 'rm -rf "$$scratch"' EXIT; \
 	  "$(PYTHON)" -m build --sdist $(BUILD_FLAGS) --outdir "$$scratch"; \
-	  "$(PYTHON)" -m cibuildwheel --output-dir dist "$$scratch"/*.tar.gz
+	  "$(PYTHON)" -m cibuildwheel --config-file '{package}/cibuildwheel.toml' --output-dir dist "$$scratch"/*.tar.gz
 
 npm-pack:
 	"$(PYTHON)" scripts/pack_npm.py "$(WEB_DIR)" dist
