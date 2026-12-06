@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -15,6 +17,7 @@ concurrency:
 
 jobs:
   source:
+    if: github.event_name != 'release'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -31,8 +34,8 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: |
-            .build/*/*/*/reference
-            .build/*/*/*/template
+            .build/linux/x86_64/*/reference
+            .build/linux/x86_64/*/template
           key: lint-postgres-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pgwhatif/versions.json', 'tools/build.py') }}
       - run: make check-patches
       - run: make lint
@@ -75,8 +78,10 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: &postgres-paths |
-            pg-build/*/*/*/reference
-            pg-build/*/*/*/template
+            pg-build/linux/*/*/reference
+            pg-build/linux/*/*/template
+            pg-build/darwin/*/*/reference
+            pg-build/darwin/*/*/template
             pg-build/wheel-engines
           key: &postgres-key ${{ env.PG_STOCK_KEY }}-${{ hashFiles('source/tools/**', 'source/native/**', 'source/include/**', 'source/patches/**', 'source/web/**', 'source/LICENSE.md') }}
           restore-keys: ${{ env.PG_STOCK_KEY }}-
@@ -195,25 +200,82 @@ jobs:
           path: source/dist/*.tgz
           if-no-files-found: error
 
-  pypi:
+  draft:
+    name: Prepare draft release
     needs: [installed-wheel, wasm]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'TkTech/pgwhatif'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: python-*
+          merge-multiple: true
+          path: assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: npm-package
+          path: assets
+      - &inventory
+        name: Verify the distributions for this tag
+        working-directory: assets
+        shell: bash
+        run: |
+          shopt -s failglob
+          version=${GITHUB_REF_NAME#v}
+          npm_version=${version/a/-alpha.}
+          npm_version=${npm_version/b/-beta.}
+          npm_version=${npm_version/rc/-rc.}
+          files=(
+            "pgwhatif-$version.tar.gz"
+            "pgwhatif-$version-py3-none-"*manylinux*x86_64.whl
+            "pgwhatif-$version-py3-none-"*manylinux*aarch64.whl
+            "pgwhatif-$version-py3-none-macosx"*"_arm64.whl"
+            "pgwhatif-$npm_version.tgz"
+          )
+          actual=(pgwhatif-*)
+          [[ ${#files[@]} == 5 && ${#actual[@]} == 5 ]]
+          tar -xOf "pgwhatif-$npm_version.tgz" package/package.json |
+            jq -e --arg v "$npm_version" '.name == "pgwhatif" and .version == $v' > /dev/null
+          sha256sum -- "${files[@]}" > ../SHA256SUMS
+      - name: Create or update the draft and attach the tested packages
+        env: &github-release
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
+            if [[ "$draft" != true ]]; then
+              echo "Release $GITHUB_REF_NAME is already published." >&2
+              exit 1
+            fi
+          else
+            flags=(--draft --verify-tag --generate-notes)
+            if [[ "$GITHUB_REF_NAME" =~ (a|b|rc)[0-9]+$ ]]; then flags+=(--prerelease); fi
+            gh release create "$GITHUB_REF_NAME" "${flags[@]}"
+          fi
+          gh release upload "$GITHUB_REF_NAME" --clobber assets/pgwhatif-*
+          gh release upload "$GITHUB_REF_NAME" --clobber SHA256SUMS
+
+  pypi:
+    if: &published github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && github.repository == 'TkTech/pgwhatif'
     runs-on: ubuntu-24.04
     environment:
       name: pypi
       url: https://pypi.org/project/pgwhatif/
     permissions:
+      contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: python-source
-          path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          pattern: python-wheel-*
-          merge-multiple: true
-          path: dist
+      - &download
+        name: Download the published release assets
+        env: *github-release
+        run: gh release download "$GITHUB_REF_NAME" --dir assets --pattern 'pgwhatif-*' --pattern SHA256SUMS
+      - *inventory
+      - &verify
+        name: Match the packages to the draft checksums
+        run: cmp SHA256SUMS assets/SHA256SUMS
+      - run: mkdir dist && mv assets/*.whl assets/*.tar.gz dist/
       - name: Verify any files from a previous publish attempt
         shell: python
         run: |
@@ -222,10 +284,6 @@ jobs:
           from urllib.error import HTTPError
           from urllib.request import urlopen
           version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
-          for platform in ("manylinux*x86_64", "manylinux*aarch64", "macosx*_arm64"):
-              wheels = list(Path("dist").glob(f"pgwhatif-{version}-py3-none-{platform}.whl"))
-              if len(wheels) != 1:
-                  raise ValueError(f"Expected one {platform} wheel for {version}, found {wheels}")
           try:
               with urlopen(f"https://pypi.org/pypi/pgwhatif/{version}/json", timeout=30) as response:
                   files = json.load(response)["urls"]
@@ -244,8 +302,7 @@ jobs:
         if: hashFiles('dist/*') != ''
 
   npm:
-    needs: [installed-wheel, wasm]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'TkTech/pgwhatif'
+    if: *published
     runs-on: ubuntu-24.04
     environment:
       name: npm
@@ -254,10 +311,9 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: npm-package
-          path: dist
+      - *download
+      - *inventory
+      - *verify
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: '24'
@@ -265,8 +321,7 @@ jobs:
       - name: Publish the tested tarball with trusted publishing
         run: |
           set -euo pipefail
-          tarball=(dist/*.tgz)
-          test "${#tarball[@]}" -eq 1
+          tarball=(assets/*.tgz)
           version=$(tar -xOf "${tarball[0]}" package/package.json | jq -er '.version')
           code=$(curl --silent --show-error --output metadata.json --write-out '%{http_code}' "https://registry.npmjs.org/pgwhatif/$version")
           case "$code" in
