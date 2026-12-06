@@ -168,7 +168,9 @@ static void snapshot_indexes(JsonbContainer *table)
             ListCell *col;
             initStringInfo(&definition);
             appendStringInfo(&definition, "CREATE %sINDEX %s ON %s USING %s (",
-                             pgwhatif_flag(spec, "unique", false) ? "UNIQUE " : "",
+                             pgwhatif_flag(spec, "unique", pgwhatif_flag(spec, "primary", false))
+                                 ? "UNIQUE "
+                                 : "",
                              quote_identifier(pgwhatif_string_field(spec, "name", NULL)),
                              quote_qualified_identifier(schema, name),
                              quote_identifier(pgwhatif_string_field(spec, "method", "btree")));
@@ -353,24 +355,77 @@ static char *parameter_value(JsonbValue *v)
     return pgwhatif_string_value(v);
 }
 
-static bool collect_references(Node *node, StringInfo out)
+typedef struct ReferenceScope {
+    StringInfo out;
+    List *ctes;
+    RangeVar *write_target;
+} ReferenceScope;
+
+static bool collect_references(Node *node, ReferenceScope *scope)
 {
+    ReferenceScope local = *scope;
+    WithClause *with = NULL;
+    ListCell *lc;
+
     if (!node)
         return false;
+    check_stack_depth();
     if (IsA(node, RangeVar)) {
         RangeVar *r = (RangeVar *)node;
-        if (out->len > 1)
-            appendStringInfoChar(out, ',');
-        appendStringInfoString(out, "{\"name\":");
-        escape_json(out, r->relname);
-        if (r->schemaname) {
-            appendStringInfoString(out, ",\"schema\":");
-            escape_json(out, r->schemaname);
+        if (!r->schemaname && r != scope->write_target) {
+            foreach (lc, scope->ctes) {
+                CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+                if (strcmp(cte->ctename, r->relname) == 0)
+                    return false;
+            }
         }
-        appendStringInfoChar(out, '}');
+        if (scope->out->len > 1)
+            appendStringInfoChar(scope->out, ',');
+        appendStringInfoString(scope->out, "{\"name\":");
+        escape_json(scope->out, r->relname);
+        if (r->schemaname) {
+            appendStringInfoString(scope->out, ",\"schema\":");
+            escape_json(scope->out, r->schemaname);
+        }
+        appendStringInfoChar(scope->out, '}');
         return false;
     }
-    return raw_expression_tree_walker(node, collect_references, out);
+    /* WITH bodies are visited below, in namespace order. Row locks name aliases. */
+    if (IsA(node, WithClause) || IsA(node, LockingClause))
+        return false;
+    if (IsA(node, SelectStmt))
+        with = ((SelectStmt *)node)->withClause;
+    else if (IsA(node, InsertStmt)) {
+        with = ((InsertStmt *)node)->withClause;
+        local.write_target = ((InsertStmt *)node)->relation;
+    } else if (IsA(node, UpdateStmt)) {
+        with = ((UpdateStmt *)node)->withClause;
+        local.write_target = ((UpdateStmt *)node)->relation;
+    } else if (IsA(node, DeleteStmt)) {
+        with = ((DeleteStmt *)node)->withClause;
+        local.write_target = ((DeleteStmt *)node)->relation;
+#if PG_VERSION_NUM >= 150000
+    } else if (IsA(node, MergeStmt)) {
+        with = ((MergeStmt *)node)->withClause;
+        local.write_target = ((MergeStmt *)node)->relation;
+#endif
+    }
+
+    if (with) {
+        local.ctes = list_copy(scope->ctes);
+        if (with->recursive)
+            local.ctes = list_concat(local.ctes, with->ctes);
+        foreach (lc, with->ctes) {
+            CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+            collect_references(cte->ctequery, &local);
+            if (!with->recursive)
+                local.ctes = lappend(local.ctes, cte);
+        }
+    }
+    raw_expression_tree_walker(node, collect_references, &local);
+    if (with)
+        list_free(local.ctes);
+    return false;
 }
 
 static char *plan_request(const char *input)
@@ -424,13 +479,20 @@ static char *plan_request(const char *input)
 #endif
               ))
         elog(ERROR, "expected a query that PostgreSQL can prepare");
+    if (IsA(stmt, SelectStmt)) {
+        SelectStmt *left = (SelectStmt *)stmt;
+        while (left->op != SETOP_NONE)
+            left = left->larg;
+        if (left->intoClause)
+            elog(ERROR, "SELECT INTO is not a preparable query");
+    }
     if (pgwhatif_flag(req, "source_only", false))
         return pgwhatif_source_spans(stmt, sql);
     if (pgwhatif_flag(req, "references_only", false)) {
         StringInfoData refs;
         initStringInfo(&refs);
         appendStringInfoChar(&refs, '[');
-        collect_references(stmt, &refs);
+        collect_references(stmt, &(ReferenceScope){.out = &refs});
         appendStringInfoChar(&refs, ']');
         return refs.data;
     }
@@ -529,6 +591,8 @@ static char *plan_request(const char *input)
             elog(ERROR, "expected a single rewritten query");
         query = linitial_node(Query, rewritten);
     }
+    if (query->commandType == CMD_UTILITY)
+        elog(ERROR, "expected a query that PostgreSQL can prepare");
     planned = standard_planner(query, sql, CURSOR_OPT_PARALLEL_OK, bindings
 #if PG_VERSION_NUM >= 190000
                                ,

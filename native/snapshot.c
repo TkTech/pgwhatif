@@ -11,6 +11,7 @@
 #include "access/amapi.h"
 #include "access/reloptions.h"
 #include "catalog/pg_index.h"
+#include "catalog/pg_constraint.h"
 #include "catalog/heap.h"
 #include "commands/defrem.h"
 #include "nodes/execnodes.h"
@@ -18,6 +19,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_utilcmd.h"
+#include "parser/parse_coerce.h"
 #include "access/sysattr.h"
 #include "access/htup_details.h"
 #include "catalog/namespace.h"
@@ -244,8 +246,14 @@ Relation pgwhatif_snapshot_table(JsonbContainer *spec)
         attr = TupleDescAttr(attrs, i);
         attr->attrelid = row.oid;
         attr->attnotnull = !pgwhatif_flag(column, "nullable", true);
+        if (attr->attnotnull && !attrs->constr) {
+            attrs->constr = palloc0(sizeof(TupleConstr));
+            attrs->constr->has_not_null = true;
+        }
 #if PG_VERSION_NUM >= 180000
         populate_compact_attribute(attrs, i);
+        if (attr->attnotnull)
+            TupleDescCompactAttr(attrs, i)->attnullability = ATTNULLABLE_VALID;
 #endif
         pgwhatif_catalog_fixed(AttributeRelationId, Anum_pg_attribute_attcollation, attr,
                                ATTRIBUTE_FIXED_PART_SIZE);
@@ -366,6 +374,49 @@ static void child_indexes(Relation parent, IndexStmt *source, const char *sql)
     }
 }
 
+/* Let the upstream parser prove functional dependencies from a real conkey.
+ * INCLUDE attributes belong only to the index, never to the constraint. */
+static void primary_constraint(Relation heap, Relation index, IndexInfo *info, bool immediate)
+{
+    Datum values[Natts_pg_constraint] = {0}, keys[INDEX_MAX_KEYS];
+    bool nulls[Natts_pg_constraint] = {0};
+    Oid existing;
+    int nkeys = info->ii_NumIndexKeyAttrs;
+    if (get_primary_key_attnos(heap->rd_id, true, &existing))
+        elog(ERROR, "multiple primary keys for %s", RelationGetRelationName(heap));
+    for (int i = 0; i < nkeys; i++) {
+        AttrNumber attno = info->ii_IndexAttrNumbers[i];
+        if (attno <= 0 || !TupleDescAttr(heap->rd_att, attno - 1)->attnotnull)
+            elog(ERROR, "primary keys require non-null table columns");
+        keys[i] = Int16GetDatum(attno);
+    }
+    memset(nulls + Anum_pg_constraint_conkey - 1, true,
+           Natts_pg_constraint - Anum_pg_constraint_conkey + 1);
+    nulls[Anum_pg_constraint_conkey - 1] = false;
+    values[Anum_pg_constraint_oid - 1] = ObjectIdGetDatum(next_oid++);
+    values[Anum_pg_constraint_conname - 1] = NameGetDatum(&index->rd_rel->relname);
+    values[Anum_pg_constraint_connamespace - 1] = ObjectIdGetDatum(heap->rd_rel->relnamespace);
+    values[Anum_pg_constraint_contype - 1] = CharGetDatum(CONSTRAINT_PRIMARY);
+    values[Anum_pg_constraint_conrelid - 1] = ObjectIdGetDatum(heap->rd_id);
+    values[Anum_pg_constraint_conindid - 1] = ObjectIdGetDatum(index->rd_id);
+    values[Anum_pg_constraint_condeferrable - 1] = BoolGetDatum(!immediate);
+    values[Anum_pg_constraint_convalidated - 1] = BoolGetDatum(true);
+    values[Anum_pg_constraint_conislocal - 1] = BoolGetDatum(true);
+#if PG_VERSION_NUM >= 180000
+    values[Anum_pg_constraint_conenforced - 1] = BoolGetDatum(true);
+#endif
+    values[Anum_pg_constraint_conkey - 1] =
+        PointerGetDatum(construct_array(keys, nkeys, INT2OID, 2, true, TYPALIGN_SHORT));
+    pgwhatif_catalog_insert(ConstraintRelationId, values, nulls);
+#if PG_VERSION_NUM >= 170000
+    heap->rd_ispkdeferrable = !immediate;
+    heap->rd_pkindex = index->rd_id;
+#else
+    if (immediate)
+        heap->rd_pkindex = index->rd_id;
+#endif
+}
+
 void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *sql, bool cascade)
 {
     Oid nsp = get_namespace_oid(stmt->relation->schemaname, false);
@@ -378,6 +429,8 @@ void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *
     Oid types[INDEX_MAX_KEYS] = {0}, classes[INDEX_MAX_KEYS] = {0};
     Datum options[INDEX_MAX_KEYS] = {0}, values[Natts_pg_index] = {0};
     bool nulls[Natts_pg_index] = {0};
+    bool primary = pgwhatif_flag(spec, "primary", false);
+    bool immediate = pgwhatif_flag(spec, "immediate", true);
     int nkeys = list_length(stmt->indexParams);
     int natts = nkeys + list_length(stmt->indexIncludingParams);
     List *elems;
@@ -395,6 +448,8 @@ void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *
     if (nkeys < 1 || natts > INDEX_MAX_KEYS || (nkeys > 1 && !routine->amcanmulticol) ||
         (natts != nkeys && !routine->amcaninclude) || (stmt->unique && !routine->amcanunique))
         elog(ERROR, "unsupported index key definition for %s", stmt->accessMethod);
+    if ((primary || !immediate) && (cascade || !stmt->unique || stmt->whereClause))
+        elog(ERROR, "constraint metadata requires an existing, unconditional unique index");
     heap = pgwhatif_model_open(heap_oid, false);
     if (heap->rd_rel->relkind != RELKIND_RELATION &&
         heap->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
@@ -493,7 +548,8 @@ void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *
 #if PG_VERSION_NUM >= 150000
     values[Anum_pg_index_indnullsnotdistinct - 1] = stmt->nulls_not_distinct;
 #endif
-    values[Anum_pg_index_indimmediate - 1] = true;
+    values[Anum_pg_index_indisprimary - 1] = BoolGetDatum(primary);
+    values[Anum_pg_index_indimmediate - 1] = BoolGetDatum(immediate);
     values[Anum_pg_index_indisvalid - 1] = true;
     values[Anum_pg_index_indisready - 1] = true;
     values[Anum_pg_index_indislive - 1] = true;
@@ -524,6 +580,8 @@ void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *
     if (stmt->whereClause)
         index->rd_indpred = make_ands_implicit(
             canonicalize_qual((Expr *)eval_const_expressions(NULL, stmt->whereClause), false));
+    if (primary)
+        primary_constraint(heap, index, info, immediate);
     heap->rd_indexlist = lappend_oid(heap->rd_indexlist, row.oid);
     heap->rd_rel->relhasindex = true;
     if (cascade && heap->rd_rel->relkind == RELKIND_PARTITIONED_TABLE && stmt->relation->inh) {
@@ -573,7 +631,8 @@ void pgwhatif_foreign_keys(JsonbContainer *spec)
         foreach (idx, to->rd_indexlist) {
             Relation index = pgwhatif_model_open(lfirst_oid(idx), false);
             Form_pg_index form = index->rd_index;
-            if (!form->indisunique || index->rd_indpred || form->indnkeyatts != info->nkeys)
+            if (!form->indisunique || !form->indimmediate || index->rd_indpred ||
+                form->indnkeyatts != info->nkeys)
                 continue;
             for (i = 0; i < info->nkeys; i++) {
                 int j;
@@ -582,18 +641,36 @@ void pgwhatif_foreign_keys(JsonbContainer *spec)
                     ;
                 if (j == info->nkeys)
                     break;
-                info->conpfeqop[i] = get_opfamily_member(
-                    index->rd_opfamily[j], index->rd_opcintype[j], fk_type, BTEqualStrategyNumber);
-                if (!OidIsValid(info->conpfeqop[i]))
+                Oid family = index->rd_opfamily[j], input = index->rd_opcintype[j];
+                Oid base_fk = getBaseType(fk_type);
+                Oid equality = get_opfamily_member(family, input, base_fk, BTEqualStrategyNumber);
+                if (!OidIsValid(equality) ||
+                    !OidIsValid(
+                        get_opfamily_member(family, base_fk, base_fk, BTEqualStrategyNumber))) {
+                    /* Like ATAddForeignKeyConstraint, coerce both columns together for
+                     * opclasses shared by types such as varchar or polymorphic arrays. */
+                    Oid types[] = {TupleDescAttr(to->rd_att, info->confkey[i] - 1)->atttypid,
+                                   fk_type};
+                    Oid targets[] = {input, input};
+                    if (!can_coerce_type(2, types, targets, COERCION_IMPLICIT))
+                        break;
+                    equality = get_opfamily_member(family, input, input, BTEqualStrategyNumber);
+                }
+                if (!OidIsValid(equality))
                     break;
+                info->conpfeqop[i] = equality;
             }
             if (i == info->nkeys) {
                 matched = true;
                 break;
             }
         }
-        if (!matched)
-            elog(ERROR, "no matching unique index for the foreign key");
+        if (!matched) {
+            pgwhatif_warning(
+                psprintf("Foreign key from %s to %s omitted: no matching immediate unique index.",
+                         RelationGetRelationName(from), RelationGetRelationName(to)));
+            continue;
+        }
         from->rd_fkeylist = lappend(from->rd_fkeylist, info);
     }
 }

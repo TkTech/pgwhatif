@@ -94,7 +94,7 @@ def test_worker_reports_nonfinite_estimate(page, major):
 
 
 def test_worker_inspects_sql_without_catalog(page, major):
-    sql = "SELECT id FROM public.orders"
+    sql = "WITH items AS (SELECT id FROM public.orders) SELECT id FROM items"
     refs = page.evaluate(
         "args => window.plan(...args)", [major, {"sql": sql, "references_only": True}]
     )
@@ -102,5 +102,7 @@ def test_worker_inspects_sql_without_catalog(page, major):
     spans = page.evaluate(
         "args => window.plan(...args)", [major, {"sql": sql, "source_only": True}]
     )
-    relation = next(span for span in spans["result"] if span["kind"] == "relation")
-    assert sql.encode()[relation["start"] : relation["end"]] == b"public.orders"
+    text = sql.encode()
+    assert {
+        text[span["start"] : span["end"]] for span in spans["result"] if span["kind"] == "relation"
+    } == {b"public.orders", b"items"}

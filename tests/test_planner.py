@@ -9,7 +9,14 @@ from dataclasses import asdict
 from pathlib import Path
 
 import pytest
-from reference_db import JOIN_ACCOUNTS, NULL_MEMOS, REFERENCE_QUERIES, capture_reference
+from reference_db import (
+    GROUP_ACCOUNTS,
+    GROUP_REDUNDANT,
+    JOIN_ACCOUNTS,
+    NULL_MEMOS,
+    REFERENCE_QUERIES,
+    capture_reference,
+)
 
 from pgwhatif import PlanError, describe_index, plan
 
@@ -165,6 +172,7 @@ def billing_snapshot(stock):
     accounts["indexes"] = [
         {
             "name": "accounts_pkey",
+            "primary": True,
             "columns": keys,
             "unique": True,
             "pages": stock.account_index_pages,
@@ -175,9 +183,32 @@ def billing_snapshot(stock):
     return {"relations": [accounts, invoices]}
 
 
-@pytest.mark.parametrize("sql", [JOIN_ACCOUNTS, NULL_MEMOS])
+@pytest.mark.parametrize("sql", [JOIN_ACCOUNTS, NULL_MEMOS, GROUP_ACCOUNTS, GROUP_REDUNDANT])
 def test_join_matches_stock(check, billing_snapshot, stock, sql):
     assert check(sql, billing_snapshot)["explain"][0]["Plan"] == stock.plans[sql][0]["Plan"]
+
+
+@pytest.mark.parametrize("metadata", [{"primary": False}, {"immediate": False}])
+def test_grouping_requires_immediate_primary_key(billing_snapshot, major, metadata):
+    billing_snapshot["relations"][0]["indexes"][0].update(metadata)
+    with pytest.raises(PlanError, match="must appear in the GROUP BY"):
+        plan(GROUP_ACCOUNTS, snapshot=billing_snapshot, version=major)
+
+
+def test_primary_key_excludes_include_columns(check, billing_snapshot, major):
+    index = billing_snapshot["relations"][0]["indexes"][0]
+    index["definition"] = (
+        "CREATE UNIQUE INDEX accounts_pkey ON public.accounts(region, account) INCLUDE (label)"
+    )
+    check(GROUP_ACCOUNTS, billing_snapshot)
+    with pytest.raises(PlanError, match="must appear in the GROUP BY"):
+        plan("SELECT label FROM accounts GROUP BY region", snapshot=billing_snapshot, version=major)
+
+
+def test_foreign_key_without_backing_index(check, billing_snapshot):
+    billing_snapshot["relations"][0]["indexes"].clear()
+    result = check(JOIN_ACCOUNTS, billing_snapshot)
+    assert any("no matching immediate unique index" in warning for warning in result["warnings"])
 
 
 def test_foreign_key_join_estimate(check, billing_snapshot, stock):

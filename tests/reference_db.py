@@ -25,18 +25,19 @@ VACUUM ANALYZE orders;
 
 CREATE TABLE accounts (
     region integer NOT NULL,
-    account integer NOT NULL,
+    account varchar(8) NOT NULL,
+    label text,
     PRIMARY KEY (region, account)
 );
 
 CREATE TABLE invoices (
     region integer NOT NULL,
-    account integer NOT NULL,
+    account varchar(8) NOT NULL,
     memo text,
     CONSTRAINT account_fk FOREIGN KEY (region, account) REFERENCES accounts
 );
 
-INSERT INTO accounts SELECT i, i FROM generate_series(1, 256) AS i;
+INSERT INTO accounts SELECT i, i::text, i::text FROM generate_series(1, 256) AS i;
 
 INSERT INTO invoices
 SELECT region, account, CASE WHEN invoice % 4 <> 0 THEN 'paid' END
@@ -55,6 +56,7 @@ PREPARE lookup(integer) AS SELECT id FROM orders WHERE id = $1;
 # Stock EXPLAIN plans the write statements without applying them to the fixture.
 REFERENCE_QUERIES = (
     "SELECT DISTINCT id FROM orders",
+    "SELECT id FROM orders WHERE id IS NULL",
     "SELECT 'e913eb08-b350-4c01-8dbc-e75960cd0041'::uuid",
     "SELECT 123.456::numeric = 123.456::numeric, 0.1::numeric + 0.2::numeric",
     """SELECT 'alpha'::text COLLATE "C" < 'beta', DATE '2020-01-01' < TIMESTAMP '2021-01-01'""",
@@ -66,6 +68,8 @@ REFERENCE_QUERIES = (
     "DELETE FROM orders WHERE id = 7",
     "INSERT INTO orders (id, status) VALUES (3, 1)",
 )
+GROUP_ACCOUNTS = "SELECT region, account, label, count(*) FROM accounts GROUP BY region, account"
+GROUP_REDUNDANT = GROUP_ACCOUNTS + ", label"
 JOIN_ACCOUNTS = """
 SELECT invoices.memo FROM invoices
 JOIN accounts USING (region, account)
@@ -133,7 +137,7 @@ def capture_reference(release: str) -> Reference:
         "EXPLAIN (FORMAT JSON, VERBOSE) EXECUTE lookup(NULL);",
         "EXPLAIN (FORMAT JSON, VERBOSE) SELECT id FROM orders WHERE status = 1;",
     ]
-    queries = (*REFERENCE_QUERIES, JOIN_ACCOUNTS, NULL_MEMOS)
+    queries = (*REFERENCE_QUERIES, JOIN_ACCOUNTS, NULL_MEMOS, GROUP_ACCOUNTS, GROUP_REDUNDANT)
     statements.extend(f"EXPLAIN (FORMAT JSON, VERBOSE) {query};" for query in queries)
     statements.extend(
         [

@@ -62,3 +62,33 @@ def test_large_partition_request_recovers(majors, pytestconfig):
     else:
         assert result.root.relation_name == "p42"
     assert pgwhatif.plan("SELECT 1", version=major).root.node_type == "Result"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("WITH a AS (SELECT * FROM a), b AS (SELECT * FROM a) SELECT * FROM b", [{"name": "a"}]),
+        (
+            "WITH RECURSIVE a AS (SELECT * FROM b), b AS (SELECT * FROM public.a) SELECT * FROM a",
+            [{"name": "a", "schema": "public"}],
+        ),
+        ("SELECT * FROM (WITH t AS (SELECT 1) SELECT * FROM t) q, t", [{"name": "t"}]),
+        ('WITH "X" AS (SELECT 1) SELECT * FROM x, "X"', [{"name": "x"}]),
+        ("WITH t AS (SELECT 1) UPDATE t SET id = 1 FROM t src", [{"name": "t"}]),
+        (
+            "WITH t AS (DELETE FROM t RETURNING *) INSERT INTO t SELECT * FROM t",
+            [{"name": "t"}, {"name": "t"}],
+        ),
+        ("SELECT * FROM t AS alias FOR UPDATE OF alias", [{"name": "t"}]),
+    ],
+)
+def test_cte_reference_scope(major, sql, expected):
+    assert pgwhatif._request({"sql": sql, "references_only": True}, major) == expected
+
+
+def test_preparable_statement_gate(major):
+    for query in ("CREATE TABLE t (id int)", "SELECT 1 INTO t UNION ALL SELECT 2"):
+        for options in ({}, {"references_only": True}, {"source_only": True}):
+            with pytest.raises(pgwhatif.PlanError, match="prepar"):
+                pgwhatif._request({"sql": query, **options}, major)
+    assert pgwhatif.plan("SELECT 1", version=major).root.node_type == "Result"

@@ -201,6 +201,11 @@ LIMITED = {
         "InSecurityRestrictedOperation",
         "InLocalUserIdChange",
     },
+    "pg_constraint": {
+        "check_functional_grouping",
+        "get_primary_key_attnos",
+        "get_relation_constraint_attnos",
+    },
     "pg_proc": set(),
     "pg_type": set(),
 }

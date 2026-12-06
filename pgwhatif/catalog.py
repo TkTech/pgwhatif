@@ -33,6 +33,8 @@ class IndexDefinition(_IndexSize):
 
     definition: str
     name: str | None = None
+    primary: bool | None = None
+    immediate: bool | None = None
 
 
 @dataclass(slots=True)
@@ -43,6 +45,8 @@ class Index(_IndexSize):
     columns: list[str]
     method: str | None = None
     unique: bool | None = None
+    primary: bool | None = None
+    immediate: bool | None = None
 
 
 @dataclass(slots=True)

@@ -23,9 +23,11 @@ COSTS = {
     "max_parallel_workers_per_gather",
     "min_parallel_index_scan_size",
     "min_parallel_table_scan_size",
+    "parallel_leader_participation",
     "parallel_setup_cost",
     "parallel_tuple_cost",
     "random_page_cost",
+    "recursive_worktable_factor",
     "seq_page_cost",
     "work_mem",
 }
