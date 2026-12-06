@@ -321,7 +321,7 @@ jobs:
       - name: Publish the tested tarball with trusted publishing
         run: |
           set -euo pipefail
-          tarball=(assets/*.tgz)
+          tarball=(./assets/*.tgz)
           version=$(tar -xOf "${tarball[0]}" package/package.json | jq -er '.version')
           code=$(curl --silent --show-error --output metadata.json --write-out '%{http_code}' "https://registry.npmjs.org/pgwhatif/$version")
           case "$code" in
