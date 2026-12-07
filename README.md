@@ -48,6 +48,148 @@ if comparison.observed:
 Walk the tree with `node.children` and inspect planner decisions in
 `comparison.trace`.
 
+### Advanced Example
+
+Would a partial covering index help a prepared statement that fetches a
+customer’s open orders? This example gives PostgreSQL 16 the same query and
+column statistics in each scenario. It also supplies size estimates for both
+the existing index and the candidate.
+
+```python
+from dataclasses import replace
+from pprint import pp
+
+from pgwhatif import Column, Index, IndexDefinition, PathEvent, Relation, Snapshot, plan
+
+# Define the schema for the table(s) we're interested in
+orders = Relation(
+    "orders",
+    columns=[
+        Column("id", "bigint", nullable=False, n_distinct=-1),
+        Column("customer_id", "bigint", n_distinct=10_000),
+        Column("status", "text", n_distinct=4, avg_width=8),
+    ],
+    schema="public",
+    rows=1_000_000,
+    pages=12_500,
+    all_visible_pages=11_000,
+    indexes=[Index("orders_customer", ["customer_id"], pages=1_100, tree_height=2)],
+)
+# Define the current/hypothetical state of the catalog
+snapshot = Snapshot(
+    version=16,
+    relations=[orders],
+    settings={"random_page_cost": "1.1", "max_parallel_workers_per_gather": "0"},
+)
+sql = "SELECT id FROM public.orders WHERE customer_id = $1 AND status = $2"
+
+baseline = plan(
+    sql,
+    snapshot=snapshot,
+    mode="custom",
+    parameter_types=["bigint", "text"],
+    parameters=[42, "open"],
+    trace=False,
+)
+candidate = IndexDefinition(
+    "CREATE INDEX open_orders ON public.orders (customer_id) INCLUDE (id) WHERE status = 'open'",
+    rows=250_000,
+    pages=960,
+    tree_height=2,
+)
+# A custom version of the plan, where every parameter is known. Since the
+# planner knows status = 'open', we can see it picks our new open_orders index.
+custom = plan(
+    sql,
+    snapshot=snapshot,
+    parameter_types=["bigint", "text"],
+    mode="custom",
+    parameters=[42, "open"],
+    hypothetical_indexes=[candidate],
+    trace=True,
+)
+# A generic version of the plan, where we don't know the values of the
+# parameters so we can't use the covering index.
+generic = plan(
+    sql,
+    snapshot=snapshot,
+    mode="generic",
+    parameter_types=["bigint", "text"],
+    hypothetical_indexes=[candidate],
+    trace=False,
+)
+# What happens if we removed the existing index? We'll see the plan drop to a
+# sequential scan.
+removed = plan(
+    sql,
+    snapshot=replace(snapshot, relations=[replace(orders, indexes=[])]),
+    mode="custom",
+    parameter_types=["bigint", "text"],
+    parameters=[42, "open"],
+    trace=False,
+)
+
+pp(
+    {
+        "Current indexes": baseline.explain.to_dict(),
+        "Candidate, custom": custom.explain.to_dict(),
+        "Candidate, generic": generic.explain.to_dict(),
+        "Existing index removed": removed.explain.to_dict(),
+    }
+)
+
+print(
+    "Index paths considered:",
+    sorted({e.index for e in custom.trace if isinstance(e, PathEvent) and e.index}),
+)
+```
+
+The custom plan knows that `$2` is `'open'`, so it can use the partial index.
+Its estimated cost falls from 113.53 to 5.26. The generic plan must work for
+every status and keeps the existing index. Removing that index gives a
+sequential scan.
+
+#### Extended statistics
+
+Suppose `ANALYZE` reports a dependency of 0.8 from `customer_id` to `status`
+and 12,000 distinct customer/status pairs. The dependency affects the estimate
+for the two equality filters above. The distinct count affects the estimate
+for `GROUP BY` on the same columns.
+
+```python
+from pgwhatif import DistinctCount, ExtendedStatistics, FunctionalDependency
+
+stats = ExtendedStatistics(
+    columns=["customer_id", "status"],
+    dependencies=[FunctionalDependency(["customer_id"], "status", degree=0.8)],
+    ndistinct=[DistinctCount(["customer_id", "status"], count=12_000)],
+)
+with_stats = replace(snapshot, relations=[replace(orders, extended_statistics=[stats])])
+
+filtered = plan(
+    sql,
+    snapshot=with_stats,
+    mode="custom",
+    parameter_types=["bigint", "text"],
+    parameters=[42, "open"],
+    trace=False,
+)
+print("Matching orders:", baseline.root.plan_rows, "->", filtered.root.plan_rows)
+
+groups = "SELECT customer_id, status, count(*) FROM public.orders GROUP BY customer_id, status"
+print(
+    "Customer/status groups:",
+    plan(groups, snapshot=snapshot, trace=False).root.plan_rows,
+    "->",
+    plan(groups, snapshot=with_stats, trace=False).root.plan_rows,
+)
+```
+
+PostgreSQL 16 raises the estimated number of matching orders from 25 to 85 and
+lowers the estimated number of groups from 40,000 to 12,000. The more
+information we can give the planner, the more accurate our hypothetical plans
+can be.
+
 ## Browser
 
 Install from npm and copy the worker and its versioned engines to your site's
