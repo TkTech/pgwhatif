@@ -295,6 +295,7 @@ PLANNER_BUILTINS = {
     "interval_lt",
     "interval_ne",
     "interval_out",
+    "make_interval",
     "now",
     "statement_timestamp",
     "time_cmp",

@@ -63,6 +63,8 @@ REFERENCE_QUERIES = (
     """SELECT 'alpha'::text COLLATE "C" < 'beta', DATE '2020-01-01' < TIMESTAMP '2021-01-01'""",
     "SELECT row_number() OVER (ORDER BY id) FROM orders",
     "SELECT * FROM generate_series(1, 3)",
+    "SELECT make_interval(secs => id, days => 2), make_interval(mins => 3) FROM orders",
+    """SELECT * FROM jsonb_to_recordset('[{"id": 1}]'::jsonb) AS r(id integer, label text)""",
     """SELECT key, value FROM jsonb_each_text('{"order": 42}'::jsonb)""",
     "SELECT * FROM unnest(ARRAY[1, 2, 3], ARRAY['one', 'two'])",
     "SELECT (id::text::varchar(8))::varchar(16), 'alphabet'::varchar(3) FROM orders",
