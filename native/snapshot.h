@@ -16,11 +16,12 @@ extern void pgwhatif_warning(const char *message);
 extern void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *sql,
                                     bool cascade);
 extern IndexStmt *pgwhatif_index_statement(const char *sql);
-extern Relation pgwhatif_snapshot_table(JsonbContainer *table);
+extern void pgwhatif_snapshot_table(JsonbContainer *table);
 extern void pgwhatif_partitions_reset(void);
 extern void pgwhatif_partition_key(Relation rel, JsonbContainer *spec);
 extern void pgwhatif_attach(Relation rel, JsonbContainer *spec);
 extern void pgwhatif_finish_partitions(void);
+extern void pgwhatif_extended_stats(Relation rel, JsonbContainer *obj, Oid oid);
 extern void pgwhatif_foreign_keys(JsonbContainer *spec);
 extern Relation pgwhatif_snapshot_lookup(JsonbContainer *spec, const char *schema,
                                          const char *name);

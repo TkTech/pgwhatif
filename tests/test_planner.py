@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from reference_db import (
     BULK_INSERT,
+    CORRELATED_QUERIES,
     GROUP_ACCOUNTS,
     GROUP_REDUNDANT,
     JOIN_ACCOUNTS,
@@ -163,6 +164,64 @@ def test_existing_index(check, indexed_snapshot, stock):
 def test_plan_matches_stock(sql, check, indexed_snapshot, stock):
     reference = stock.plans[sql]
     assert check(sql, indexed_snapshot)["explain"][0]["Plan"] == reference[0]["Plan"]
+
+
+@pytest.mark.parametrize("sql", CORRELATED_QUERIES)
+def test_extended_statistics_match_stock(sql, stock, check):
+    table = stock.relations["correlated"]
+    reference = stock.plans[sql][0]["Plan"]
+    baseline = check(sql, {"relations": [table]})["explain"][0]["Plan"]
+    assert baseline["Plan Rows"] != reference["Plan Rows"]
+    stats = [
+        {
+            "columns": ["a", "b"],
+            "ndistinct": [{"columns": ["a", "b"], "count": 100}],
+            "dependencies": [
+                {"determinants": [left], "dependent": right, "degree": 1}
+                for left, right in (("a", "b"), ("b", "a"))
+            ],
+        }
+    ]
+    scenario = {**table, "extended_statistics": stats}
+    assert check(sql, {"relations": [scenario]})["explain"][0]["Plan"] == reference
+    inherited = {**table, "extended_statistics": [{**stats[0], "inherited": True}]}
+    assert check(sql, {"relations": [inherited]})["explain"][0]["Plan"] == baseline
+
+
+def test_partition_parent_uses_tree_distinct_count(check, partition_tree):
+    parent, *leaves = partition_tree
+    for relation in partition_tree:
+        relation["columns"] = [
+            {"name": name, "type": "integer", "n_distinct": 100} for name in ("day", "region")
+        ]
+    for leaf in leaves:
+        leaf.update(rows=5000, pages=25)
+    counts = [
+        {
+            "columns": ["day", "region"],
+            "inherited": inherited,
+            "ndistinct": [{"columns": ["day", "region"], "count": count}],
+        }
+        for inherited, count in [(False, 3), (True, 100)]
+    ]
+    result = check(
+        "SELECT day, region, count(*) FROM events GROUP BY day, region",
+        {"relations": [{**parent, "extended_statistics": counts}, *leaves]},
+    )
+    assert result["explain"][0]["Plan"]["Plan Rows"] == 100
+
+
+def test_extended_distinct_counts_require_all_subsets(snapshot, major):
+    table = snapshot["relations"][0]
+    table["columns"].append({"name": "region", "type": "int"})
+    table["extended_statistics"] = [
+        {
+            "columns": ["id", "status", "region"],
+            "ndistinct": [{"columns": ["id", "status"], "count": 100}],
+        }
+    ]
+    with pytest.raises(PlanError, match="incomplete extended distinct counts"):
+        plan(QUERY, snapshot=snapshot, version=major)
 
 
 @pytest.fixture

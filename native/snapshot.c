@@ -197,7 +197,7 @@ static void column_stats(JsonbContainer *col, Form_pg_attribute attr, bool inher
     pgwhatif_catalog_insert(StatisticRelationId, values, nulls);
 }
 
-Relation pgwhatif_snapshot_table(JsonbContainer *spec)
+void pgwhatif_snapshot_table(JsonbContainer *spec)
 {
     const char *name = identifier(spec, "name", NULL);
     Oid nsp = namespace_for(identifier(spec, "schema", "public"));
@@ -301,7 +301,10 @@ Relation pgwhatif_snapshot_table(JsonbContainer *spec)
     entry->visible = Min(row.relallvisible, pages);
     entry->use_catalog_density =
         pgwhatif_field(spec, "catalog_tuples") && pgwhatif_field(spec, "catalog_pages");
-    return rel;
+    if (pgwhatif_field(spec, "partition_by"))
+        pgwhatif_partition_key(rel, pgwhatif_object(pgwhatif_field(spec, "partition_by")));
+    foreach (lc, pgwhatif_items(spec, "extended_statistics"))
+        pgwhatif_extended_stats(rel, pgwhatif_object(lfirst(lc)), next_oid++);
 }
 
 BlockNumber pgwhatif_physical_pages(Relation rel)

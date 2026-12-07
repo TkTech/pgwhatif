@@ -519,10 +519,7 @@ static char *plan_request(const char *input)
             elog(ERROR, "unsupported snapshot version");
         foreach (lc, relations) {
             JsonbContainer *spec = pgwhatif_object(lfirst(lc));
-            Relation table = pgwhatif_snapshot_table(spec);
-            if (pgwhatif_field(spec, "partition_by"))
-                pgwhatif_partition_key(table,
-                                       pgwhatif_object(pgwhatif_field(spec, "partition_by")));
+            pgwhatif_snapshot_table(spec);
             snapshot_indexes(spec);
         }
         foreach (lc, relations) {
@@ -538,7 +535,7 @@ static char *plan_request(const char *input)
         if (relations)
             pgwhatif_warning(
                 "Most-common values and histogram bounds are unavailable. Selectivity uses the "
-                "supplied scalar statistics and PostgreSQL defaults.");
+                "supplied statistics and PostgreSQL defaults.");
     }
     foreach (lc, pgwhatif_items(req, "hypothetical_indexes")) {
         JsonbValue *value = lfirst(lc);

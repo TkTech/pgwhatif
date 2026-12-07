@@ -47,6 +47,14 @@ VACUUM ANALYZE accounts;
 
 VACUUM ANALYZE invoices;
 
+CREATE TABLE correlated (a integer, b integer);
+
+INSERT INTO correlated SELECT i % 100, i % 100 FROM generate_series(1, 10000) AS i;
+
+CREATE STATISTICS correlated_stats (dependencies, ndistinct) ON a, b FROM correlated;
+
+VACUUM ANALYZE correlated;
+
 SET plan_cache_mode = force_generic_plan;
 
 PREPARE lookup(integer) AS SELECT id FROM orders WHERE id = $1;
@@ -82,6 +90,10 @@ SELECT invoices.memo FROM invoices
 JOIN accounts USING (region, account)
 """.strip()
 NULL_MEMOS = JOIN_ACCOUNTS + " WHERE invoices.memo IS NULL"
+CORRELATED_QUERIES = (
+    "SELECT * FROM correlated WHERE a = 17 AND b = 17",
+    "SELECT a, b, count(*) FROM correlated GROUP BY a, b",
+)
 
 # Compute the portable snapshot in the reference backend. Only scalar pg_stats
 # fields leave it. The skewed status column tests the consequence of that policy.
@@ -146,7 +158,14 @@ def capture_reference(release: str) -> Reference:
         f"PREPARE bulk_insert AS {BULK_INSERT};",
         "EXPLAIN (FORMAT JSON, VERBOSE) EXECUTE bulk_insert(NULL, NULL);",
     ]
-    queries = (*REFERENCE_QUERIES, JOIN_ACCOUNTS, NULL_MEMOS, GROUP_ACCOUNTS, GROUP_REDUNDANT)
+    queries = (
+        *REFERENCE_QUERIES,
+        *CORRELATED_QUERIES,
+        JOIN_ACCOUNTS,
+        NULL_MEMOS,
+        GROUP_ACCOUNTS,
+        GROUP_REDUNDANT,
+    )
     statements.extend(f"EXPLAIN (FORMAT JSON, VERBOSE) {query};" for query in queries)
     statements.extend(
         [

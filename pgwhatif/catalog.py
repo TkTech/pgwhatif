@@ -71,6 +71,33 @@ class ForeignKey:
 
 
 @dataclass(slots=True)
+class DistinctCount:
+    columns: list[str]
+    count: float
+
+
+@dataclass(slots=True)
+class FunctionalDependency:
+    determinants: list[str]
+    dependent: str
+    degree: float
+
+
+@dataclass(slots=True)
+class ExtendedStatistics:
+    """Estimates on plain columns. Set inherited when the sample includes descendants.
+
+    PostgreSQL 14 uses tree estimates for partitioned tables and own-row estimates
+    for other relations.
+    """
+
+    columns: list[str]
+    ndistinct: list[DistinctCount] = field(default_factory=list)
+    dependencies: list[FunctionalDependency] = field(default_factory=list)
+    inherited: bool = False
+
+
+@dataclass(slots=True)
 class Relation:
     name: str
     columns: list[Column]
@@ -84,6 +111,7 @@ class Relation:
     partition_by: PartitionKey | None = None
     partition_parent: PartitionParent | None = None
     foreign_keys: list[ForeignKey] | None = None
+    extended_statistics: list[ExtendedStatistics] | None = None
 
 
 @dataclass(slots=True, kw_only=True)

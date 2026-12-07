@@ -27,6 +27,8 @@ CATALOGS = (
     "pg_constraint",
     "pg_index",
     "pg_statistic",
+    "pg_statistic_ext",
+    "pg_statistic_ext_data",
     "pg_inherits",
     "pg_partitioned_table",
     "pg_tablespace",
