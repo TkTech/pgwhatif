@@ -4,6 +4,7 @@
 #include "runtime.h"
 #include "catalog_memory.h"
 #include "snapshot.h"
+#include "access/session.h"
 #include "mb/pg_wchar.h"
 #include "pgtime.h"
 #include "rewrite/rewriteHandler.h"
@@ -621,6 +622,7 @@ char *pgwhatif_compute(const char *input)
     PG_TRY();
     {
         InterruptPending = true;
+        InitializeSession();
         SetDatabaseEncoding(PG_UTF8);
         session_timezone = log_timezone = pg_tzset("GMT");
         pgwhatif_catalog_init();

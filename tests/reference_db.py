@@ -56,18 +56,23 @@ PREPARE lookup(integer) AS SELECT id FROM orders WHERE id = $1;
 # Stock EXPLAIN plans the write statements without applying them to the fixture.
 REFERENCE_QUERIES = (
     "SELECT DISTINCT id FROM orders",
+    "SELECT bit_length(id::text) FROM orders",
     "SELECT id FROM orders WHERE id IS NULL",
     "SELECT 'e913eb08-b350-4c01-8dbc-e75960cd0041'::uuid",
     "SELECT 123.456::numeric = 123.456::numeric, 0.1::numeric + 0.2::numeric",
     """SELECT 'alpha'::text COLLATE "C" < 'beta', DATE '2020-01-01' < TIMESTAMP '2021-01-01'""",
     "SELECT row_number() OVER (ORDER BY id) FROM orders",
     "SELECT * FROM generate_series(1, 3)",
+    """SELECT key, value FROM jsonb_each_text('{"order": 42}'::jsonb)""",
+    "SELECT * FROM unnest(ARRAY[1, 2, 3], ARRAY['one', 'two'])",
+    "SELECT (id::text::varchar(8))::varchar(16), 'alphabet'::varchar(3) FROM orders",
     "SELECT id FROM orders TABLESAMPLE SYSTEM (10)",
     "SELECT (SELECT b.id FROM orders b WHERE b.id = a.id LIMIT 1) FROM orders a",
     "UPDATE orders SET status = 4 WHERE id = 7",
     "DELETE FROM orders WHERE id = 7",
     "INSERT INTO orders (id, status) VALUES (3, 1)",
 )
+BULK_INSERT = "INSERT INTO orders (id, status) SELECT * FROM unnest($1::int[], $2::int[])"
 GROUP_ACCOUNTS = "SELECT region, account, label, count(*) FROM accounts GROUP BY region, account"
 GROUP_REDUNDANT = GROUP_ACCOUNTS + ", label"
 JOIN_ACCOUNTS = """
@@ -136,6 +141,8 @@ def capture_reference(release: str) -> Reference:
         "SELECT to_json(pg_relation_size('orders_id') / current_setting('block_size')::integer) AS index_pages;",
         "EXPLAIN (FORMAT JSON, VERBOSE) EXECUTE lookup(NULL);",
         "EXPLAIN (FORMAT JSON, VERBOSE) SELECT id FROM orders WHERE status = 1;",
+        f"PREPARE bulk_insert AS {BULK_INSERT};",
+        "EXPLAIN (FORMAT JSON, VERBOSE) EXECUTE bulk_insert(NULL, NULL);",
     ]
     queries = (*REFERENCE_QUERIES, JOIN_ACCOUNTS, NULL_MEMOS, GROUP_ACCOUNTS, GROUP_REDUNDANT)
     statements.extend(f"EXPLAIN (FORMAT JSON, VERBOSE) {query};" for query in queries)
@@ -195,5 +202,5 @@ def capture_reference(release: str) -> Reference:
         heap=heap,
         indexed=indexed,
         skewed=skewed,
-        plans=dict(zip(queries, reference_plans, strict=True)),
+        plans=dict(zip((BULK_INSERT, *queries), reference_plans, strict=True)),
     )

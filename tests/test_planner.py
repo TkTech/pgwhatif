@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from reference_db import (
+    BULK_INSERT,
     GROUP_ACCOUNTS,
     GROUP_REDUNDANT,
     JOIN_ACCOUNTS,
@@ -158,7 +159,7 @@ def test_existing_index(check, indexed_snapshot, stock):
     assert stock.indexed[0]["Plan"]["Node Type"] != stock.heap[0]["Plan"]["Node Type"]
 
 
-@pytest.mark.parametrize("sql", REFERENCE_QUERIES)
+@pytest.mark.parametrize("sql", (*REFERENCE_QUERIES, BULK_INSERT))
 def test_plan_matches_stock(sql, check, indexed_snapshot, stock):
     reference = stock.plans[sql]
     assert check(sql, indexed_snapshot)["explain"][0]["Plan"] == reference[0]["Plan"]

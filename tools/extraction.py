@@ -145,6 +145,9 @@ LIMITED = {
         "get_object_type",
     },
     "heap": {"SystemAttributeDefinition", "SystemAttributeByName"},
+    "session": {"InitializeSession"},
+    # PG14–16 delegate the return-type check to the exported _ext variant.
+    "functions": {"check_sql_fn_retval", "check_sql_fn_retval_ext"},
     "funcapi": {
         "get_func_result_name",
         "get_expr_result_type",
