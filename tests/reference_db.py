@@ -214,6 +214,8 @@ def stock_server(release: str):
                     "-f",
                     "-",
                 ],
+                # The relocatable stock installation is built with --disable-rpath.
+                env={**os.environ, "LD_LIBRARY_PATH": str(binaries.parent / "lib")},
                 input=statement,
                 text=True,
                 capture_output=True,
