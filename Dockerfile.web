@@ -23,7 +23,7 @@ COPY --from=wheel --chown=planner:planner /pgwhatif-*-manylinux*x86_64.whl /home
 RUN python3 -m venv /tmp/consumer \
     && /tmp/consumer/bin/pip install --no-deps --no-index /home/planner/wheels/*.whl \
     && /tmp/consumer/bin/pip install "pytest>=8.4,<10" \
-    && /tmp/consumer/bin/python -I -m pytest tests/test_planner.py --web-dir /home/planner/assets
+    && /tmp/consumer/bin/python -I -m pytest tests/test_planner.py tests/test_apply.py tests/test_schema_fidelity.py --web-dir /home/planner/assets
 
 FROM scratch
 COPY --from=builder /home/planner/assets/ /

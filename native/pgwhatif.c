@@ -152,7 +152,7 @@ IndexStmt *pgwhatif_index_statement(const char *sql)
     return stmt;
 }
 
-static void snapshot_indexes(JsonbContainer *table)
+void pgwhatif_snapshot_indexes(JsonbContainer *table)
 {
     const char *schema = pgwhatif_string_field(table, "schema", "public");
     const char *name = pgwhatif_string_field(table, "name", NULL);
@@ -429,6 +429,48 @@ static bool collect_references(Node *node, ReferenceScope *scope)
     return false;
 }
 
+void pgwhatif_load_snapshot(JsonbContainer *snap)
+{
+    ListCell *lc;
+    pgwhatif_settings(NULL);
+    if (snap) {
+        List *relations = pgwhatif_items(snap, "relations");
+        char *locale = pgwhatif_string_field(snap, "database_collation", "C");
+        pgwhatif_database_collation(locale);
+        if (pgwhatif_field(snap, "as_of_unix_ms")) {
+            /* Milliseconds since 1970, in the civil date range 0001 through 9999. */
+            double ms =
+                pgwhatif_number(snap, "as_of_unix_ms", 0, -62135596800000.0, 253402300799999.0);
+            if (floor(ms) != ms)
+                elog(ERROR, "as_of_unix_ms must be an integer");
+            snapshot_time =
+                (int64)ms * 1000 - (int64)(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * USECS_PER_DAY;
+            have_snapshot_time = true;
+        }
+        if (pgwhatif_number(snap, "format", 1, 1, 1) != 1)
+            elog(ERROR, "unsupported snapshot version");
+        foreach (lc, relations) {
+            JsonbContainer *spec = pgwhatif_object(lfirst(lc));
+            pgwhatif_snapshot_table(spec);
+            pgwhatif_snapshot_indexes(spec);
+        }
+        foreach (lc, relations) {
+            JsonbContainer *spec = pgwhatif_object(lfirst(lc));
+            if (pgwhatif_field(spec, "partition_parent"))
+                pgwhatif_attach(pgwhatif_snapshot_lookup(spec, "schema", "name"),
+                                pgwhatif_object(pgwhatif_field(spec, "partition_parent")));
+            if (pgwhatif_items(spec, "foreign_keys"))
+                pgwhatif_foreign_keys(spec, false);
+        }
+        pgwhatif_finish_partitions();
+        pgwhatif_settings(snap);
+        if (relations)
+            pgwhatif_warning(
+                "Most-common values and histogram bounds are unavailable. Selectivity uses the "
+                "supplied statistics and PostgreSQL defaults.");
+    }
+}
+
 static char *plan_request(const char *input)
 {
     Jsonb *json = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(input)));
@@ -452,6 +494,14 @@ static char *plan_request(const char *input)
     int i, nparams;
     bool generic = !strcmp(mode, "generic");
 
+    if (pgwhatif_field(req, "hypothetical_indexes"))
+        elog(ERROR, "apply CREATE INDEX to the snapshot before planning");
+    if (pgwhatif_field(req, "apply")) {
+        initStringInfo(&notices);
+        warnings = &notices;
+        return pgwhatif_apply(snapshot ? pgwhatif_object(snapshot) : NULL,
+                              pgwhatif_string_field(req, "apply", NULL));
+    }
     if (pgwhatif_field(req, "describe_index")) {
         IndexStmt *idx =
             pgwhatif_index_statement(pgwhatif_string_field(req, "describe_index", NULL));
@@ -501,49 +551,7 @@ static char *plan_request(const char *input)
         elog(ERROR, "mode must be generic or custom");
     initStringInfo(&notices);
     warnings = &notices;
-    pgwhatif_settings(NULL);
-    if (snapshot) {
-        JsonbContainer *snap = pgwhatif_object(snapshot);
-        List *relations = pgwhatif_items(snap, "relations");
-        if (pgwhatif_field(snap, "as_of_unix_ms")) {
-            /* Milliseconds since 1970, in the civil date range 0001 through 9999. */
-            double ms =
-                pgwhatif_number(snap, "as_of_unix_ms", 0, -62135596800000.0, 253402300799999.0);
-            if (floor(ms) != ms)
-                elog(ERROR, "as_of_unix_ms must be an integer");
-            snapshot_time =
-                (int64)ms * 1000 - (int64)(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * USECS_PER_DAY;
-            have_snapshot_time = true;
-        }
-        if (pgwhatif_number(snap, "format", 1, 1, 1) != 1)
-            elog(ERROR, "unsupported snapshot version");
-        foreach (lc, relations) {
-            JsonbContainer *spec = pgwhatif_object(lfirst(lc));
-            pgwhatif_snapshot_table(spec);
-            snapshot_indexes(spec);
-        }
-        foreach (lc, relations) {
-            JsonbContainer *spec = pgwhatif_object(lfirst(lc));
-            if (pgwhatif_field(spec, "partition_parent"))
-                pgwhatif_attach(pgwhatif_snapshot_lookup(spec, "schema", "name"),
-                                pgwhatif_object(pgwhatif_field(spec, "partition_parent")));
-            if (pgwhatif_items(spec, "foreign_keys"))
-                pgwhatif_foreign_keys(spec);
-        }
-        pgwhatif_finish_partitions();
-        pgwhatif_settings(snap);
-        if (relations)
-            pgwhatif_warning(
-                "Most-common values and histogram bounds are unavailable. Selectivity uses the "
-                "supplied statistics and PostgreSQL defaults.");
-    }
-    foreach (lc, pgwhatif_items(req, "hypothetical_indexes")) {
-        JsonbValue *value = lfirst(lc);
-        JsonbContainer *spec = value->type == jbvString ? NULL : pgwhatif_object(value);
-        char *definition =
-            spec ? pgwhatif_string_field(spec, "definition", NULL) : pgwhatif_string_value(value);
-        pgwhatif_snapshot_index(pgwhatif_index_statement(definition), spec, definition, true);
-    }
+    pgwhatif_load_snapshot(snapshot ? pgwhatif_object(snapshot) : NULL);
     spans = pgwhatif_source_spans(stmt, sql);
     raw = makeNode(RawStmt);
     raw->stmt = stmt;
@@ -635,7 +643,10 @@ char *pgwhatif_compute(const char *input)
         FlushErrorState();
         initStringInfo(&out);
         appendStringInfoString(&out, "{\"error\":");
-        escape_json(&out, err->message);
+        char *message = err->detail && err->sqlerrcode == ERRCODE_GENERATED_ALWAYS
+                            ? psprintf("%s. %s", err->message, err->detail)
+                            : err->message;
+        escape_json(&out, pgwhatif_statement_error(message, err->cursorpos));
         appendStringInfoChar(&out, '}');
         result = out.data;
     }

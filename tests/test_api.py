@@ -40,12 +40,12 @@ def test_typed_catalog(major: int) -> None:
     baseline = assert_type(plan(sql, snapshot=snapshot), PlanResult)
     root = assert_type(baseline.root, PlanNode)
     assert root.node_type == "Seq Scan"
-    candidate = IndexDefinition("CREATE INDEX by_id ON public.orders (id)", tree_height=0)
-    description = assert_type(describe_index(candidate.definition, version=major), IndexDescription)
+    ddl = "CREATE INDEX by_id ON public.orders (id)"
+    description = assert_type(describe_index(ddl, version=major), IndexDescription)
     assert description.name == "by_id" and description.table == orders.name
-    result = plan(
-        sql, snapshot=snapshot, hypothetical_indexes=[candidate], explain=baseline.explain
-    )
+    proposed = snapshot.apply(ddl)
+    assert_type(proposed.index("by_id"), Index | IndexDefinition).tree_height = 0
+    result = plan(sql, snapshot=proposed, explain=baseline.explain)
     assert result.version and result.version.split(".")[0] == str(major)
     assert result.mode == "generic" and result.root.index_name == description.name
     assert result.observed == baseline.explain
@@ -74,7 +74,9 @@ def test_typed_catalog(major: int) -> None:
         foreign_keys=[ForeignKey(["order_id"], "orders", ["id"])],
     )
     leaf = Relation(
-        "lines_first", columns, partition_parent=PartitionParent("lines", "FOR VALUES IN (1)")
+        "lines_first",
+        columns,
+        partition_parent=PartitionParent("lines", "FOR VALUES IN (1)"),
     )
     snapshot.relations.extend([lines, leaf])
     bound = plan("SELECT * FROM lines WHERE order_id = $1", snapshot=snapshot, parameters=[1])

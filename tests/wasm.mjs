@@ -10,9 +10,13 @@ const base = pathToFileURL(resolve(directory) + '/');
 const { loadPlanner } = await import(new URL('runtime.mjs', base));
 const engine = await loadPlanner(Number(major), base, async url => new Response(await readFile(url)));
 
-for (const { request, result } of JSON.parse(await text(process.stdin))) {
+for (const { request, result, error: expectedError } of JSON.parse(await text(process.stdin))) {
   try {
-    assert.deepEqual(engine.request(request), result);
+    if (expectedError !== undefined) {
+      assert.throws(() => engine.request(request), { message: expectedError });
+    } else {
+      assert.deepEqual(engine.request(request), result);
+    }
   } catch (error) {
     const input = request.sql || request.describe_index || 'imported EXPLAIN';
     console.error(`PostgreSQL ${major} failed to match native output for`, input);

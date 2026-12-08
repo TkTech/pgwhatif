@@ -11,6 +11,7 @@
 #include "access/amapi.h"
 #include "access/reloptions.h"
 #include "catalog/pg_index.h"
+#include "catalog/index.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/heap.h"
 #include "commands/defrem.h"
@@ -48,6 +49,11 @@ typedef struct SnapshotRelation {
     double rows;
     BlockNumber pages;
     double visible;
+    IndexInfo *index_info;
+    const char **defaults;
+    JsonbContainer *check_spec;
+    bool referenced_by_fk;
+    bool attached_index;
     bool use_catalog_density;
     int height;
 } SnapshotRelation;
@@ -74,7 +80,8 @@ void pgwhatif_snapshot_reset(void)
 {
     pgwhatif_partitions_reset();
     relations = NULL;
-    next_oid = FIRST_SNAPSHOT_OID;
+    if (!next_oid)
+        next_oid = FIRST_SNAPSHOT_OID;
     pgwhatif_overlay_reset();
 }
 
@@ -137,12 +144,13 @@ static Relation descriptor(Oid oid, Form_pg_class row, TupleDesc attrs)
     relation->rd_tableam = &planner_heap;
     relation->rd_isvalid = relation->rd_indexvalid = relation->rd_statvalid =
         relation->rd_fkeyvalid = true;
-    entry->relation = relation;
-    entry->rows = row->reltuples < 0 ? 0 : row->reltuples;
-    entry->pages = Max(row->relpages, 0);
-    entry->visible = row->relallvisible;
-    entry->height = -1;
-    entry->use_catalog_density = false;
+    /* dynahash initializes only the key of a new entry. */
+    *entry = (SnapshotRelation){.oid = oid,
+                                .relation = relation,
+                                .rows = Max(row->reltuples, 0),
+                                .pages = Max(row->relpages, 0),
+                                .visible = row->relallvisible,
+                                .height = -1};
     return relation;
 }
 
@@ -213,6 +221,10 @@ void pgwhatif_snapshot_table(JsonbContainer *spec)
     double rows = pgwhatif_number(spec, "rows", -1, 0, 1e18);
     double pages = pgwhatif_number(spec, "pages", -1, 0, MaxBlockNumber);
     int i = 0;
+    if (pgwhatif_flag(spec, "row_security", false))
+        elog(ERROR, "row-level security requires policy and role context for table %s", name);
+    if (pgwhatif_items(spec, "inherits"))
+        elog(ERROR, "ordinary inheritance is unsupported for table %s", name);
     if (natts < 1 || natts > MaxHeapAttributeNumber)
         elog(ERROR, "invalid number of columns in %s", name);
     if (OidIsValid(get_relname_relid(name, nsp)))
@@ -246,9 +258,41 @@ void pgwhatif_snapshot_table(JsonbContainer *spec)
         attr = TupleDescAttr(attrs, i);
         attr->attrelid = row.oid;
         attr->attnotnull = !pgwhatif_flag(column, "nullable", true);
-        if (attr->attnotnull && !attrs->constr) {
-            attrs->constr = palloc0(sizeof(TupleConstr));
-            attrs->constr->has_not_null = true;
+        if (pgwhatif_field(column, "collation")) {
+            char *coll = pgwhatif_string_field(column, "collation", NULL);
+            if (strcmp(coll, "C") && strcmp(coll, "POSIX"))
+                elog(ERROR, "unsupported column collation %s", coll);
+            if (!OidIsValid(attr->attcollation))
+                elog(ERROR, "type of column %s is not collatable", colname);
+            attr->attcollation =
+                get_collation_oid(list_make2(makeString("pg_catalog"), makeString(coll)), false);
+        }
+        char *identity = pgwhatif_string_field(column, "identity", "");
+        char *gen = pgwhatif_string_field(column, "generated", "");
+        if (*identity) {
+            if (strcmp(identity, "always") && strcmp(identity, "by default"))
+                elog(ERROR, "invalid identity kind on %s", colname);
+            attr->attidentity = !strcmp(identity, "always") ? 'a' : 'd';
+        }
+        if (*gen) {
+            if (!strcmp(gen, "stored"))
+                attr->attgenerated = 's';
+#if PG_VERSION_NUM >= 180000
+            else if (!strcmp(gen, "virtual"))
+                attr->attgenerated = 'v';
+#endif
+            else
+                elog(ERROR, "unsupported generated column kind %s on %s", gen, colname);
+        }
+        attr->atthasdef = pgwhatif_field(column, "default_expr") || attr->attgenerated;
+        if (attr->attnotnull || attr->attgenerated || attr->atthasdef) {
+            if (!attrs->constr)
+                attrs->constr = palloc0(sizeof(TupleConstr));
+            attrs->constr->has_not_null |= attr->attnotnull;
+            attrs->constr->has_generated_stored |= (attr->attgenerated == 's');
+#if PG_VERSION_NUM >= 180000
+            attrs->constr->has_generated_virtual |= (attr->attgenerated == 'v');
+#endif
         }
 #if PG_VERSION_NUM >= 180000
         populate_compact_attribute(attrs, i);
@@ -301,10 +345,51 @@ void pgwhatif_snapshot_table(JsonbContainer *spec)
     entry->visible = Min(row.relallvisible, pages);
     entry->use_catalog_density =
         pgwhatif_field(spec, "catalog_tuples") && pgwhatif_field(spec, "catalog_pages");
+    pgwhatif_constraints(rel, spec);
+    if (pgwhatif_field(spec, "checks") || pgwhatif_flag(spec, "checks_incomplete", false))
+        entry->check_spec = spec;
     if (pgwhatif_field(spec, "partition_by"))
         pgwhatif_partition_key(rel, pgwhatif_object(pgwhatif_field(spec, "partition_by")));
     foreach (lc, pgwhatif_items(spec, "extended_statistics"))
         pgwhatif_extended_stats(rel, pgwhatif_object(lfirst(lc)), next_oid++);
+}
+
+/* Captures need not contain a serial sequence or user function to plan a
+ * read. PostgreSQL requests a default only for a write that actually uses it. */
+void pgwhatif_remember_default(Relation rel, int attno, const char *sql)
+{
+    SnapshotRelation *entry = relation_entry(rel->rd_id, HASH_FIND);
+    if (!entry->defaults)
+        entry->defaults = palloc0(sizeof(char *) * rel->rd_att->natts);
+    entry->defaults[attno - 1] = sql;
+}
+
+void pgwhatif_prepare_default(Relation rel, int attno)
+{
+    SnapshotRelation *entry = relation_entry(rel->rd_id, HASH_FIND);
+    if (entry && entry->defaults && entry->defaults[attno - 1]) {
+        pgwhatif_cook_default(rel, attno, entry->defaults[attno - 1]);
+        entry->defaults[attno - 1] = NULL;
+    }
+}
+
+void pgwhatif_prepare_checks(Relation rel)
+{
+    SnapshotRelation *entry = relation_entry(rel->rd_id, HASH_FIND);
+    if (!entry || !entry->check_spec)
+        return;
+    if (pgwhatif_flag(entry->check_spec, "checks_incomplete", false))
+        elog(ERROR, "constraint exclusion requires uncaptured CHECK constraints on %s",
+             RelationGetRelationName(rel));
+    pgwhatif_cook_checks(rel, entry->check_spec);
+    entry->check_spec = NULL;
+}
+
+bool pgwhatif_index_referenced(const char *schema, const char *name)
+{
+    Oid oid = get_relname_relid(name, get_namespace_oid(schema, false));
+    SnapshotRelation *entry = relation_entry(oid, HASH_FIND);
+    return entry && entry->referenced_by_fk;
 }
 
 BlockNumber pgwhatif_physical_pages(Relation rel)
@@ -346,7 +431,8 @@ int pgwhatif_tree_height(Relation rel)
     return entry ? entry->height : -1;
 }
 
-static void child_indexes(Relation parent, IndexStmt *source, const char *sql)
+static void child_indexes(Relation parent, Relation parent_index, IndexInfo *info,
+                          IndexStmt *source, const char *sql)
 {
     PartitionDesc desc = parent->rd_partdesc;
     for (int i = 0; i < desc->nparts; i++) {
@@ -360,6 +446,22 @@ static void child_indexes(Relation parent, IndexStmt *source, const char *sql)
         AttrMap *map = build_attrmap_by_name(child->rd_att, parent->rd_att);
 #endif
         CHECK_FOR_INTERRUPTS();
+        bool attached = false;
+        foreach (lc, child->rd_indexlist) {
+            SnapshotRelation *entry = relation_entry(lfirst_oid(lc), HASH_FIND);
+            Relation existing = entry->relation;
+            if (!entry->attached_index &&
+                CompareIndexInfo(entry->index_info, info, existing->rd_indcollation,
+                                 parent_index->rd_indcollation, existing->rd_opfamily,
+                                 parent_index->rd_opfamily, map)) {
+                pgwhatif_attach_index(child, existing, parent_index);
+                entry->attached_index = true;
+                attached = true;
+                break;
+            }
+        }
+        if (attached)
+            continue;
         stmt->relation = makeRangeVar(get_namespace_name(child->rd_rel->relnamespace),
                                       pstrdup(RelationGetRelationName(child)), -1);
         stmt->relation->inh = true;
@@ -373,7 +475,11 @@ static void child_indexes(Relation parent, IndexStmt *source, const char *sql)
         stmt->whereClause = map_variable_attnos(stmt->whereClause, 1, 0, map, InvalidOid, &whole);
         if (whole)
             elog(ERROR, "cannot map a whole-row index predicate to a partition");
+        pgwhatif_record_index(stmt, sql, get_namespace_name(parent->rd_rel->relnamespace),
+                              source->idxname);
         pgwhatif_snapshot_index(stmt, NULL, sql, true);
+        Oid child_idx = get_relname_relid(stmt->idxname, child->rd_rel->relnamespace);
+        relation_entry(child_idx, HASH_FIND)->attached_index = true;
     }
 }
 
@@ -451,7 +557,8 @@ void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *
     if (nkeys < 1 || natts > INDEX_MAX_KEYS || (nkeys > 1 && !routine->amcanmulticol) ||
         (natts != nkeys && !routine->amcaninclude) || (stmt->unique && !routine->amcanunique))
         elog(ERROR, "unsupported index key definition for %s", stmt->accessMethod);
-    if ((primary || !immediate) && (cascade || !stmt->unique || stmt->whereClause))
+    if ((primary || !immediate || pgwhatif_flag(spec, "constraint", false)) &&
+        (cascade || !stmt->unique || stmt->whereClause))
         elog(ERROR, "constraint metadata requires an existing, unconditional unique index");
     heap = pgwhatif_model_open(heap_oid, false);
     if (heap->rd_rel->relkind != RELKIND_RELATION &&
@@ -485,6 +592,7 @@ void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *
     entry = relation_entry(row.oid, HASH_FIND);
     entry->rows = rows;
     entry->pages = pages;
+    entry->referenced_by_fk = pgwhatif_flag(spec, "referenced_by_fk", false);
     entry->height = pgwhatif_number(spec, "tree_height",
                                     pages <= 2 ? 0 : ceil(log(pages - 1) / log(256)), 0, 64);
     index->rd_indexcxt = CurrentMemoryContext;
@@ -503,8 +611,23 @@ void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *
     info->ii_NumIndexAttrs = natts;
     info->ii_NumIndexKeyAttrs = nkeys;
     info->ii_Unique = stmt->unique;
+    info->ii_Am = am;
+#if PG_VERSION_NUM >= 150000
+    info->ii_NullsNotDistinct = stmt->nulls_not_distinct;
+#endif
     pgwhatif_index_attributes(info, stmt, heap, am, routine->amcanorder, types,
                               index->rd_indcollation, classes, options, index->rd_indoption);
+    List *constraint_keys = pgwhatif_items(spec, "constraint_keys");
+    if (constraint_keys) {
+        if (list_length(constraint_keys) != nkeys)
+            elog(ERROR, "index %s must preserve its constraint keys", stmt->idxname);
+        int k = 0;
+        foreach (lc, constraint_keys) {
+            AttrNumber att = get_attnum(heap_oid, pgwhatif_string_value(lfirst(lc)));
+            if (att <= 0 || info->ii_IndexAttrNumbers[k++] != att)
+                elog(ERROR, "index %s must preserve its constraint keys", stmt->idxname);
+        }
+    }
     if (cascade && heap->rd_rel->relkind == RELKIND_PARTITIONED_TABLE && stmt->unique) {
         PartitionKey key = RelationGetPartitionKey(heap);
         for (int k = 0; k < key->partnatts; k++) {
@@ -583,15 +706,20 @@ void pgwhatif_snapshot_index(IndexStmt *stmt, JsonbContainer *spec, const char *
     if (stmt->whereClause)
         index->rd_indpred = make_ands_implicit(
             canonicalize_qual((Expr *)eval_const_expressions(NULL, stmt->whereClause), false));
+    info->ii_Expressions = index->rd_indexprs;
+    info->ii_Predicate = index->rd_indpred;
+    entry->index_info = info;
+    entry->attached_index = pgwhatif_field(spec, "parent_index") != NULL;
     if (primary)
         primary_constraint(heap, index, info, immediate);
     heap->rd_indexlist = lappend_oid(heap->rd_indexlist, row.oid);
     heap->rd_rel->relhasindex = true;
-    if (cascade && heap->rd_rel->relkind == RELKIND_PARTITIONED_TABLE && stmt->relation->inh) {
+    if (heap->rd_rel->relkind == RELKIND_PARTITIONED_TABLE) {
         if (pgwhatif_field(spec, "pages") || pgwhatif_field(spec, "rows") ||
             pgwhatif_field(spec, "tree_height"))
             elog(ERROR, "specify hypothetical index sizes on individual partitions");
-        child_indexes(heap, stmt, sql);
+        if (cascade && stmt->relation->inh)
+            child_indexes(heap, index, info, stmt, sql);
     }
 }
 
@@ -604,15 +732,17 @@ Relation pgwhatif_snapshot_lookup(JsonbContainer *spec, const char *schema, cons
     return pgwhatif_model_open(oid, false);
 }
 
-void pgwhatif_foreign_keys(JsonbContainer *spec)
+void pgwhatif_foreign_keys(JsonbContainer *spec, bool required)
 {
     ListCell *lc;
     Relation from = pgwhatif_snapshot_lookup(spec, "schema", "name");
+    from->rd_fkeylist = NIL;
     foreach (lc, pgwhatif_items(spec, "foreign_keys")) {
         JsonbContainer *fk = pgwhatif_object(lfirst(lc));
         Relation to = pgwhatif_snapshot_lookup(fk, "ref_schema", "ref_relation");
         List *src = pgwhatif_items(fk, "columns"), *dst = pgwhatif_items(fk, "ref_columns");
         ForeignKeyCacheInfo *info = makeNode(ForeignKeyCacheInfo);
+        const char *ref_index = pgwhatif_string_field(fk, "ref_index", "");
         ListCell *idx;
         bool matched = false;
         int i;
@@ -634,6 +764,9 @@ void pgwhatif_foreign_keys(JsonbContainer *spec)
         foreach (idx, to->rd_indexlist) {
             Relation index = pgwhatif_model_open(lfirst_oid(idx), false);
             Form_pg_index form = index->rd_index;
+            Oid operators[INDEX_MAX_KEYS];
+            if (*ref_index && strcmp(ref_index, RelationGetRelationName(index)))
+                continue;
             if (!form->indisunique || !form->indimmediate || index->rd_indpred ||
                 form->indnkeyatts != info->nkeys)
                 continue;
@@ -661,14 +794,25 @@ void pgwhatif_foreign_keys(JsonbContainer *spec)
                 }
                 if (!OidIsValid(equality))
                     break;
-                info->conpfeqop[i] = equality;
+                operators[i] = equality;
             }
             if (i == info->nkeys) {
+                size_t bytes = sizeof(Oid) * info->nkeys;
+                if (matched && memcmp(info->conpfeqop, operators, bytes))
+                    elog(ERROR,
+                         "foreign key on %s requires ref_index to resolve its equality operators",
+                         RelationGetRelationName(from));
+                memcpy(info->conpfeqop, operators, bytes);
+                /* A capture can omit the FK's conindid. Protect every index it
+                 * could depend on until an exact dependency is available. */
+                relation_entry(index->rd_id, HASH_FIND)->referenced_by_fk = true;
                 matched = true;
-                break;
             }
         }
         if (!matched) {
+            if (required)
+                elog(ERROR, "foreign key from %s to %s has no matching immediate unique index",
+                     RelationGetRelationName(from), RelationGetRelationName(to));
             pgwhatif_warning(
                 psprintf("Foreign key from %s to %s omitted: no matching immediate unique index.",
                          RelationGetRelationName(from), RelationGetRelationName(to)));

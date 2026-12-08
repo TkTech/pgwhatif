@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from .catalog import (
+    Check,
     Column,
     ColumnStats,
     DistinctCount,
@@ -44,6 +45,7 @@ from .results import (
 )
 
 __all__ = [
+    "Check",
     "Column",
     "ColumnStats",
     "ComparisonEvent",
@@ -100,7 +102,7 @@ def _engine(major: int) -> ctypes.CDLL:
         ) from exc
     version.argtypes = []
     version.restype = ctypes.c_uint
-    if version() != 2:
+    if version() != 3:
         raise RuntimeError(f"Incompatible PostgreSQL {major} planner ABI.")
     engine.pgwhatif_request.argtypes = [ctypes.c_char_p]
     engine.pgwhatif_request.restype = ctypes.c_void_p
@@ -149,7 +151,6 @@ def plan(
     parameters: Sequence[str | int | float | bool | None] | None = None,
     mode: PlanMode | None = None,
     trace: bool = True,
-    hypothetical_indexes: Sequence[str | IndexDefinition | JSONObject] | None = None,
 ) -> PlanResult:
     """Plan SQL, inspect EXPLAIN output, or compare the two. Return a structured planner result.
 
@@ -183,7 +184,6 @@ def plan(
         "sql": (sql or "") if observed else source,
         "snapshot": snapshot if snapshot is not None else {},
         "trace": trace,
-        "hypothetical_indexes": list(hypothetical_indexes or ()),
         "parameter_types": list(parameter_types or ()),
     }
     if mode is not None:

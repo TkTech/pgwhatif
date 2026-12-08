@@ -21,6 +21,7 @@ extern void pgwhatif_index_height(IndexOptInfo *index);
 extern void pgwhatif_estimator(PlannerInfo *root, List *args, Oid function, Oid op,
                                double fraction);
 extern BlockNumber pgwhatif_index_pages(Relation rel);
+extern void pgwhatif_prepare_checks(Relation rel);
 extern void pgwhatif_relation(Index varno, Oid oid);
 extern double pgwhatif_brin_pages_per_range(Oid oid);
 extern char *pgwhatif_source_spans(Node *stmt, const char *sql);

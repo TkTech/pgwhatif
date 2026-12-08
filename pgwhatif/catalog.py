@@ -1,7 +1,7 @@
 """Inputs for the planner's synthetic catalog. Omitted estimates use PostgreSQL defaults."""
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 
 @dataclass(slots=True, kw_only=True)
@@ -18,6 +18,11 @@ class Column(ColumnStats):
     type: str
     nullable: bool | None = None
     inherited_stats: ColumnStats | None = None
+    default_expr: str | None = None
+    identity: str | None = None
+    generated: str | None = None
+    generation_expr: str | None = None
+    collation: str | None = None
 
 
 @dataclass(slots=True, kw_only=True)
@@ -25,6 +30,11 @@ class _IndexSize:
     rows: float | None = None
     pages: int | None = None
     tree_height: int | None = None
+    referenced_by_fk: bool | None = None
+    constraint: bool | None = None
+    constraint_keys: list[str] | None = None
+    parent_index: str | None = None
+    parent_schema: str | None = None
 
 
 @dataclass(slots=True)
@@ -35,6 +45,7 @@ class IndexDefinition(_IndexSize):
     name: str | None = None
     primary: bool | None = None
     immediate: bool | None = None
+    columns: list[str] | None = None
 
 
 @dataclass(slots=True)
@@ -68,6 +79,8 @@ class ForeignKey:
     ref_relation: str
     ref_columns: list[str]
     ref_schema: str | None = None
+    name: str | None = None
+    ref_index: str | None = None
 
 
 @dataclass(slots=True)
@@ -98,6 +111,14 @@ class ExtendedStatistics:
 
 
 @dataclass(slots=True)
+class Check:
+    expression: str
+    name: str | None = None
+    validated: bool = True
+    no_inherit: bool = False
+
+
+@dataclass(slots=True)
 class Relation:
     name: str
     columns: list[Column]
@@ -110,6 +131,8 @@ class Relation:
     indexes: list[Index | IndexDefinition] | None = None
     partition_by: PartitionKey | None = None
     partition_parent: PartitionParent | None = None
+    checks: list[Check] | None = None
+    checks_incomplete: bool = False
     foreign_keys: list[ForeignKey] | None = None
     extended_statistics: list[ExtendedStatistics] | None = None
 
@@ -122,3 +145,82 @@ class Snapshot:
     search_path: list[str] | None = None
     settings: dict[str, str] | None = None
     as_of_unix_ms: int | None = None
+    database_collation: str | None = None
+
+    def index(self, name: str, *, schema: str | None = None) -> Index | IndexDefinition:
+        """Look up a mutable index by its exact catalog name. Qualify ambiguous names with schema."""
+        from . import describe_index, versions
+
+        matches = []
+        for relation in self.relations:
+            namespace = relation.schema if relation.schema is not None else "public"
+            if schema is not None and namespace != schema:
+                continue
+            for index in relation.indexes or ():
+                index_name = index.name
+                if index_name is None and isinstance(index, IndexDefinition):
+                    major = self.version if self.version is not None else versions[-1]
+                    index_name = describe_index(index.definition, version=major).name
+                if index_name == name:
+                    matches.append((namespace, index))
+
+        if not matches:
+            location = f" in schema {schema!r}" if schema is not None else ""
+            raise KeyError(f"No index named {name!r}{location}")
+        if len(matches) > 1:
+            schemas = ", ".join(repr(namespace) for namespace, _ in matches)
+            raise KeyError(f"Ambiguous index {name!r}. Matching schemas: {schemas}")
+        return matches[0][1]
+
+    def apply(self, sql: str) -> "Snapshot":
+        """Return an independent snapshot after applying the DDL in order."""
+        from . import _request, versions
+
+        major = self.version if self.version is not None else versions[-1]
+        if major not in versions:
+            raise ValueError(f"Unsupported PostgreSQL major {major!r}. Choose one of {versions}.")
+        return Snapshot.from_dict(_request({"apply": sql, "snapshot": self}, major))
+
+    @classmethod
+    def from_dict(cls, document: dict[str, Any]) -> "Snapshot":
+        """Decode a materialized catalog, including nested statistics and indexes."""
+
+        def relation(row: dict[str, Any]) -> Relation:
+            data = dict(row)
+            data["columns"] = []
+            for col in row["columns"]:
+                if (stats := col.get("inherited_stats")) is not None:
+                    col = dict(col, inherited_stats=ColumnStats(**stats))
+                data["columns"].append(Column(**col))
+            if row.get("checks") is not None:
+                data["checks"] = [Check(**c) for c in row["checks"]]
+            if row.get("indexes") is not None:
+                data["indexes"] = [
+                    (IndexDefinition if "definition" in i else Index)(**i) for i in row["indexes"]
+                ]
+            for key, model in [
+                ("partition_by", PartitionKey),
+                ("partition_parent", PartitionParent),
+            ]:
+                if row.get(key) is not None:
+                    data[key] = model(**row[key])
+            if row.get("foreign_keys") is not None:
+                data["foreign_keys"] = [ForeignKey(**fk) for fk in row["foreign_keys"]]
+            if row.get("extended_statistics") is not None:
+                data["extended_statistics"] = [
+                    ExtendedStatistics(
+                        **{
+                            **s,
+                            "ndistinct": [DistinctCount(**n) for n in s.get("ndistinct", [])],
+                            "dependencies": [
+                                FunctionalDependency(**d) for d in s.get("dependencies", [])
+                            ],
+                        }
+                    )
+                    for s in row["extended_statistics"]
+                ]
+            return Relation(**data)
+
+        data = dict(document)
+        data["relations"] = [relation(r) for r in document.get("relations", [])]
+        return cls(**data)

@@ -64,6 +64,8 @@ void pgwhatif_partition_key(Relation rel, JsonbContainer *spec)
     bool nulls[Natts_pg_partitioned_table] = {0};
     ListCell *lc;
     Family *f;
+    if (pgwhatif_items(spec, "expressions") || pgwhatif_items(spec, "opclasses"))
+        elog(ERROR, "unsupported partition key expression or operator class");
     if (!strcmp(strategy, "range"))
         code = PARTITION_STRATEGY_RANGE;
     else if (!strcmp(strategy, "list"))

@@ -1,0 +1,20 @@
+--- a/src/backend/rewrite/rewriteHandler.c
++++ b/src/backend/rewrite/rewriteHandler.c
+@@ -20,4 +20,7 @@
+  */
+ #include "postgres.h"
++#ifdef PGWHATIF_STANDALONE
++#include "snapshot.h"
++#endif
+ 
+ #include "access/relation.h"
+@@ -1280,4 +1283,9 @@
+ 	}
+ 
++#ifdef PGWHATIF_STANDALONE
++	if (att_tup->atthasdef)
++		pgwhatif_prepare_default(rel, attrno);
++#endif
++
+ 	/*
+ 	 * If relation has a default for this column, fetch that expression.

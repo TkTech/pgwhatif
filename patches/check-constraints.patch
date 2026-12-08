@@ -1,0 +1,8 @@
+--- a/src/backend/optimizer/util/plancat.c
++++ b/src/backend/optimizer/util/plancat.c
+@@ -1298,2 +1298,5 @@
+ 
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_prepare_checks(relation);
++#endif
+ 	constr = relation->rd_att->constr;

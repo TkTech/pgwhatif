@@ -3,7 +3,7 @@ build = ["cp312-manylinux_{x86_64,aarch64}", "cp312-macosx_arm64"]
 archs = ["native"]
 before-build = "sh {package}/scripts/wheel-engines.sh {package}"
 test-groups = ["test"]
-test-command = "python -I -m pytest {package}/tests/test_planner.py {package}/tests/test_api.py"
+test-command = "python -I -m pytest {package}/tests/test_planner.py {package}/tests/test_apply.py {package}/tests/test_schema_fidelity.py {package}/tests/test_api.py"
 
 [tool.cibuildwheel.linux]
 # The stock reference and the release wheel use the same compiler environment.

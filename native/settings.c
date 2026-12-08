@@ -5,6 +5,7 @@
 #include "snapshot.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "optimizer/cost.h"
 #include "utils/varlena.h"
 
 typedef enum SettingType { SETTING_BOOL, SETTING_INTEGER, SETTING_REAL } SettingType;
@@ -65,6 +66,7 @@ void pgwhatif_settings(JsonbContainer *snapshot)
     size_t i;
     for (i = 0; i < lengthof(settings); i++)
         apply(&settings[i], NULL);
+    constraint_exclusion = CONSTRAINT_EXCLUSION_PARTITION;
     if (values) {
         JsonbIterator *iter = JsonbIteratorInit(pgwhatif_object(values));
         JsonbValue value;
@@ -76,6 +78,17 @@ void pgwhatif_settings(JsonbContainer *snapshot)
             name = pgwhatif_string_value(&value);
             JsonbIteratorNext(&iter, &value, true);
             v = pgwhatif_string_value(&value);
+            if (!strcmp(name, "constraint_exclusion")) {
+                bool enabled;
+                if (!pg_strcasecmp(v, "partition"))
+                    constraint_exclusion = CONSTRAINT_EXCLUSION_PARTITION;
+                else if (parse_bool(v, &enabled))
+                    constraint_exclusion =
+                        enabled ? CONSTRAINT_EXCLUSION_ON : CONSTRAINT_EXCLUSION_OFF;
+                else
+                    elog(ERROR, "invalid value for constraint_exclusion: %s", v);
+                continue;
+            }
             if (!strcmp(name, "search_path")) {
                 if (!SplitIdentifierString(v, ',', &names))
                     elog(ERROR, "invalid search_path");

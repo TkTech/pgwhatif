@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -143,9 +144,101 @@ class Reference:
     plans: dict[str, list]
 
 
+@contextmanager
+def stock_cluster(release: str):
+    """Provide an isolated stock cluster, including inside the root-run wheel builds."""
+    build = build_directory(release)
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        data = Path(tmp) / "data"
+        shutil.copytree(build / "template", data)
+        credentials = {}
+        if os.geteuid() == 0:
+            # cibuildwheel installs and tests as root in manylinux. Hand only this
+            # disposable data directory to the user who built the reference server.
+            owner = (build / "template").stat()
+            if owner.st_uid == 0:
+                raise ValueError("The stock PostgreSQL template needs a non-root owner")
+            for path in (Path(tmp), data, *data.rglob("*")):
+                os.chown(path, owner.st_uid, owner.st_gid)
+            credentials = dict(user=owner.st_uid, group=owner.st_gid, extra_groups=[])
+        yield build / "reference/bin", data, credentials
+
+
+def run_stock(release: str, statements: list[str]) -> str:
+    """Run multiline SQL against a private copy of the matching stock cluster."""
+    with stock_cluster(release) as (binaries, data, credentials):
+        stock = subprocess.run(
+            [binaries / "postgres", "--single", "-j", "-D", data, "postgres"],
+            input="\n\n".join(statements) + "\n\n",
+            text=True,
+            capture_output=True,
+            check=True,
+            **credentials,
+        )
+    if "ERROR:" in stock.stderr:
+        raise AssertionError(stock.stderr)
+
+    return stock.stdout
+
+
+@contextmanager
+def stock_server(release: str):
+    """Use real connections for reference cases that depend on the role or database."""
+    with stock_cluster(release) as (binaries, data, credentials):
+        ctl = [binaries / "pg_ctl", "-D", data, "-w", "-t", "30"]
+        log = data / "server.log"
+        start = subprocess.run(
+            [*ctl, "-l", log, "-o", "-c listen_addresses= -p 5432 -k .", "start"],
+            capture_output=True,
+            text=True,
+            **credentials,
+        )
+        if start.returncode:
+            raise RuntimeError(start.stderr + (log.read_text() if log.exists() else ""))
+
+        def sql(statement, *, role="postgres", database="postgres"):
+            result = subprocess.run(
+                [
+                    binaries / "psql",
+                    "-XqAt",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-h",
+                    data,
+                    "-p",
+                    "5432",
+                    "-U",
+                    role,
+                    "-d",
+                    database,
+                    "-f",
+                    "-",
+                ],
+                input=statement,
+                text=True,
+                capture_output=True,
+                **credentials,
+            )
+            if result.returncode:
+                raise AssertionError(result.stderr)
+            return result.stdout.strip()
+
+        try:
+            yield sql
+        finally:
+            subprocess.run(
+                [*ctl, "-m", "immediate", "stop"], check=True, capture_output=True, **credentials
+            )
+
+
+def stock_fields(output: str, name: str) -> list:
+    return [
+        json.loads(match) for match in re.findall(rf'1: {name} = "(.*?)"\t\(typeid', output, re.S)
+    ]
+
+
 def capture_reference(release: str) -> Reference:
     """Capture plans and statistics from one disposable stock database per major."""
-    build = build_directory(release)
     # In single-user mode, -j reads multiline commands up to a semicolon and a blank line.
     statements = [
         DDL.strip(),
@@ -178,41 +271,13 @@ def capture_reference(release: str) -> Reference:
             f"EXPLAIN (FORMAT JSON, VERBOSE) {JOIN_ACCOUNTS};",
         ]
     )
-    with tempfile.TemporaryDirectory() as tmp:
-        data = Path(tmp) / "data"
-        shutil.copytree(build / "template", data)
-        credentials = {}
-        if os.geteuid() == 0:
-            # cibuildwheel installs and tests as root in manylinux. Hand only this
-            # disposable data directory to the user who built the reference server.
-            owner = (build / "template").stat()
-            if owner.st_uid == 0:
-                raise ValueError("The stock PostgreSQL template needs a non-root owner")
-            for path in (Path(tmp), data, *data.rglob("*")):
-                os.chown(path, owner.st_uid, owner.st_gid)
-            credentials = dict(user=owner.st_uid, group=owner.st_gid, extra_groups=[])
-        stock = subprocess.run(
-            [build / "reference/bin/postgres", "--single", "-j", "-D", data, "postgres"],
-            input="\n\n".join(statements) + "\n\n",
-            text=True,
-            capture_output=True,
-            check=True,
-            **credentials,
-        )
-    if "ERROR:" in stock.stderr:
-        raise AssertionError(stock.stderr)
+    output = run_stock(release, statements)
 
-    def fields(name: str) -> list:
-        return [
-            json.loads(match)
-            for match in re.findall(rf'1: {name} = "(.*?)"\t\(typeid', stock.stdout, re.S)
-        ]
-
-    relations = {relation["name"]: relation for relation in fields("snapshot")}
-    (account_pages,) = fields("account_index_pages")
-    (pages,) = fields("index_pages")
-    heap, indexed, skewed, *reference_plans, expensive_join, unconstrained_join = fields(
-        "QUERY PLAN"
+    relations = {relation["name"]: relation for relation in stock_fields(output, "snapshot")}
+    (account_pages,) = stock_fields(output, "account_index_pages")
+    (pages,) = stock_fields(output, "index_pages")
+    heap, indexed, skewed, *reference_plans, expensive_join, unconstrained_join = stock_fields(
+        output, "QUERY PLAN"
     )
     return Reference(
         relations=relations,

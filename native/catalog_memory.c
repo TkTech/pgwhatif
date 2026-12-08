@@ -370,10 +370,19 @@ HeapTuple pgwhatif_catalog_next(SysScanDesc descriptor)
     return scan->next < list_length(scan->rows) ? list_nth(scan->rows, scan->next++) : NULL;
 }
 
+static bool non_c_database;
+
+void pgwhatif_database_collation(const char *locale)
+{
+    non_c_database = strcmp(locale, "C") && strcmp(locale, "POSIX");
+}
+
 bool pgwhatif_c_collation(Oid oid)
 {
     const char *name;
-    if (oid == DEFAULT_COLLATION_OID || oid == C_COLLATION_OID)
+    if (oid == DEFAULT_COLLATION_OID)
+        return !non_c_database;
+    if (oid == C_COLLATION_OID)
         return true;
     name = get_collation_name(oid);
     return name && strcmp(name, "POSIX") == 0;

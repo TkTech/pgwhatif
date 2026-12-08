@@ -7,6 +7,7 @@
 #include "utils/relcache.h"
 
 extern int64 pgwhatif_snapshot_time(void);
+extern void pgwhatif_database_collation(const char *locale);
 extern bool pgwhatif_c_collation(Oid oid);
 extern MemoryContext pgwhatif_request_context(void);
 extern void pgwhatif_catalog_init(void);

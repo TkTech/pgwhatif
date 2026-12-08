@@ -16,7 +16,7 @@ export async function loadPlanner(version, base = new URL('./', import.meta.url)
     read(new URL('engine.wasm', folder)).then(response => response.arrayBuffer()),
   ]);
   const pg = await module.default({ wasmBinary: binary });
-  if (pg._pgwhatif_abi_version() !== 2) throw new Error('Incompatible planner ABI');
+  if (pg._pgwhatif_abi_version() !== 3) throw new Error('Incompatible planner ABI');
   return {
     request(request) {
       const input = pg.stringToNewUTF8(JSON.stringify(request));

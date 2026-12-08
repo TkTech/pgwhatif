@@ -28,7 +28,8 @@ sql = "SELECT id FROM orders WHERE id = $1"
 
 baseline = plan(sql, snapshot=snapshot)
 scenario = plan(
-    sql, snapshot=snapshot, hypothetical_indexes=["CREATE INDEX by_id ON public.orders (id)"]
+    sql,
+    snapshot=snapshot.apply("CREATE INDEX by_id ON public.orders (id)"),
 )
 print(baseline.root.node_type, scenario.root.node_type)  # Seq Scan, Index Only Scan
 ```
@@ -59,7 +60,7 @@ the existing index and the candidate.
 from dataclasses import replace
 from pprint import pp
 
-from pgwhatif import Column, Index, IndexDefinition, PathEvent, Relation, Snapshot, plan
+from pgwhatif import Column, Index, PathEvent, Relation, Snapshot, plan
 
 # Define the schema for the table(s) we're interested in
 orders = Relation(
@@ -91,38 +92,37 @@ baseline = plan(
     parameters=[42, "open"],
     trace=False,
 )
-candidate = IndexDefinition(
-    "CREATE INDEX open_orders ON public.orders (customer_id) INCLUDE (id) WHERE status = 'open'",
-    rows=250_000,
-    pages=960,
-    tree_height=2,
+proposed = snapshot.apply(
+    "CREATE INDEX open_orders ON public.orders (customer_id) INCLUDE (id) WHERE status = 'open'"
 )
+candidate = proposed.index("open_orders")
+candidate.rows = 250_000
+candidate.pages = 960
+candidate.tree_height = 2
 # A custom version of the plan, where every parameter is known. Since the
 # planner knows status = 'open', we can see it picks our new open_orders index.
 custom = plan(
     sql,
-    snapshot=snapshot,
+    snapshot=proposed,
     parameter_types=["bigint", "text"],
     mode="custom",
     parameters=[42, "open"],
-    hypothetical_indexes=[candidate],
     trace=True,
 )
 # A generic version of the plan, where we don't know the values of the
 # parameters so we can't use the covering index.
 generic = plan(
     sql,
-    snapshot=snapshot,
+    snapshot=proposed,
     mode="generic",
     parameter_types=["bigint", "text"],
-    hypothetical_indexes=[candidate],
     trace=False,
 )
 # What happens if we removed the existing index? We'll see the plan drop to a
 # sequential scan.
 removed = plan(
     sql,
-    snapshot=replace(snapshot, relations=[replace(orders, indexes=[])]),
+    snapshot=snapshot.apply("DROP INDEX public.orders_customer"),
     mode="custom",
     parameter_types=["bigint", "text"],
     parameters=[42, "open"],

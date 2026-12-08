@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import copy
-import json
-import subprocess
 from dataclasses import asdict
-from pathlib import Path
 
 import pytest
 from reference_db import (
@@ -38,34 +35,14 @@ def snapshot(stock):
 @pytest.fixture
 def indexed_snapshot(stock, snapshot):
     snapshot["relations"][0]["indexes"] = [
-        {"name": "orders_id", "columns": ["id"], "pages": stock.index_pages, "tree_height": 1}
+        {
+            "name": "orders_id",
+            "columns": ["id"],
+            "pages": stock.index_pages,
+            "tree_height": 1,
+        }
     ]
     return snapshot
-
-
-@pytest.fixture(scope="module")
-def cases(major, pytestconfig):
-    examples = []
-    yield examples
-    web = pytestconfig.getoption("--web-dir")
-    if web and examples:
-        subprocess.run(
-            ["node", Path(__file__).with_name("wasm.mjs"), web.resolve(), str(major)],
-            input=json.dumps(examples),
-            text=True,
-            check=True,
-        )
-
-
-@pytest.fixture
-def check(major, release, cases):
-    def check_plan(sql, snapshot, **kwargs):
-        result = plan(sql, snapshot=snapshot, version=major, **kwargs).to_dict()
-        assert result["version"] == release
-        cases.append({"request": {"sql": sql, "snapshot": snapshot, **kwargs}, "result": result})
-        return result
-
-    return check_plan
 
 
 def test_generic_plan_and_estimator(check, snapshot, stock):
@@ -76,7 +53,7 @@ def test_generic_plan_and_estimator(check, snapshot, stock):
     )
 
 
-def test_hypothetical_index(check, snapshot, major, cases):
+def test_hypothetical_index(check, snapshot, major, cases, apply):
     # Exercise candidate DDL through the same public interface an advisor would use.
     ddl = """
         CREATE INDEX candidate ON public.orders (id DESC NULLS LAST)
@@ -93,17 +70,15 @@ def test_hypothetical_index(check, snapshot, major, cases):
         "partial": True,
     }
     cases.append({"request": {"describe_index": ddl}, "result": parsed})
-    candidates = [{"definition": ddl, "pages": 2, "rows": 100, "tree_height": 0}]
+    proposed = copy.deepcopy(apply(snapshot, ddl))
+    proposed["relations"][0]["indexes"][-1].update(pages=2, rows=100, tree_height=0)
     candidate = check(
         "SELECT status FROM orders WHERE id = $1 AND status = 1",
-        snapshot,
-        hypothetical_indexes=candidates,
+        proposed,
     )
     assert candidate["explain"][0]["Plan"]["Index Name"] == "candidate"
     assert candidate["explain"][0]["Plan"]["Node Type"] == "Index Only Scan"
-    assert "candidate" not in str(
-        check(QUERY, snapshot, hypothetical_indexes=candidates)["explain"]
-    )
+    assert "candidate" not in str(check(QUERY, proposed)["explain"])
 
 
 @pytest.mark.parametrize(
@@ -117,7 +92,7 @@ def test_hypothetical_index(check, snapshot, major, cases):
         ("gin", "jsonb", "k jsonb_path_ops", """k @> '{"ok":true}'::jsonb"""),
     ],
 )
-def test_index_method(check, method, typ, key, condition):
+def test_index_method(check, apply, method, typ, key, condition):
     test_snapshot = {
         "settings": {"enable_seqscan": "off"},
         "relations": [
@@ -131,11 +106,11 @@ def test_index_method(check, method, typ, key, condition):
     }
     result = check(
         "SELECT * FROM sample WHERE " + condition,
-        test_snapshot,
-        hypothetical_indexes=[
+        apply(
+            test_snapshot,
             f"CREATE INDEX try_{method} ON public.sample USING {method} ({key})"
-            + (" WITH (pages_per_range=16)" if method == "brin" else "")
-        ],
+            + (" WITH (pages_per_range=16)" if method == "brin" else ""),
+        ),
     )
     assert f"try_{method}" in str(result["explain"]), (method, result["explain"])
 
@@ -149,9 +124,9 @@ def test_index_method(check, method, typ, key, condition):
         "CREATE INDEX invalid_key ON public.orders (absent)",
     ],
 )
-def test_invalid_index(major, snapshot, invalid):
+def test_invalid_index(apply, snapshot, invalid):
     with pytest.raises(PlanError):
-        plan(QUERY, snapshot=snapshot, version=major, hypothetical_indexes=[invalid])
+        apply(snapshot, invalid)
 
 
 def test_existing_index(check, indexed_snapshot, stock):
@@ -211,7 +186,7 @@ def test_partition_parent_uses_tree_distinct_count(check, partition_tree):
     assert result["explain"][0]["Plan"]["Plan Rows"] == 100
 
 
-def test_extended_distinct_counts_require_all_subsets(snapshot, major):
+def test_extended_distinct_counts_require_all_subsets(snapshot, check):
     table = snapshot["relations"][0]
     table["columns"].append({"name": "region", "type": "int"})
     table["extended_statistics"] = [
@@ -221,7 +196,7 @@ def test_extended_distinct_counts_require_all_subsets(snapshot, major):
         }
     ]
     with pytest.raises(PlanError, match="incomplete extended distinct counts"):
-        plan(QUERY, snapshot=snapshot, version=major)
+        check(QUERY, snapshot)
 
 
 @pytest.fixture
@@ -249,20 +224,20 @@ def test_join_matches_stock(check, billing_snapshot, stock, sql):
 
 
 @pytest.mark.parametrize("metadata", [{"primary": False}, {"immediate": False}])
-def test_grouping_requires_immediate_primary_key(billing_snapshot, major, metadata):
+def test_grouping_requires_immediate_primary_key(billing_snapshot, check, metadata):
     billing_snapshot["relations"][0]["indexes"][0].update(metadata)
     with pytest.raises(PlanError, match="must appear in the GROUP BY"):
-        plan(GROUP_ACCOUNTS, snapshot=billing_snapshot, version=major)
+        check(GROUP_ACCOUNTS, billing_snapshot)
 
 
-def test_primary_key_excludes_include_columns(check, billing_snapshot, major):
+def test_primary_key_excludes_include_columns(check, billing_snapshot):
     index = billing_snapshot["relations"][0]["indexes"][0]
     index["definition"] = (
         "CREATE UNIQUE INDEX accounts_pkey ON public.accounts(region, account) INCLUDE (label)"
     )
     check(GROUP_ACCOUNTS, billing_snapshot)
     with pytest.raises(PlanError, match="must appear in the GROUP BY"):
-        plan("SELECT label FROM accounts GROUP BY region", snapshot=billing_snapshot, version=major)
+        check("SELECT label FROM accounts GROUP BY region", billing_snapshot)
 
 
 def test_foreign_key_without_backing_index(check, billing_snapshot):
@@ -288,10 +263,10 @@ def test_join_with_nondefault_cost(check, billing_snapshot, stock):
 
 
 @pytest.mark.parametrize("trace", [True, False])
-def test_nonfinite_estimate(major, snapshot, trace):
+def test_nonfinite_estimate(check, snapshot, trace):
     snapshot["settings"] = {"seq_page_cost": "1e308"}
     with pytest.raises(PlanError, match="finite numeric range"):
-        plan("SELECT * FROM orders", version=major, snapshot=snapshot, trace=trace)
+        check("SELECT * FROM orders", snapshot, trace=trace)
 
 
 def test_snapshot_clock(check):
@@ -325,7 +300,11 @@ def test_custom_parameters(check, indexed_snapshot):
     ("options", "expected_mode", "expected_value"),
     [
         ({}, "generic", "$1"),
-        ({"parameters": ["11111111-1111-1111-1111-111111111111"]}, "custom", "11111111"),
+        (
+            {"parameters": ["11111111-1111-1111-1111-111111111111"]},
+            "custom",
+            "11111111",
+        ),
         ({"parameters": [None]}, "custom", "NULL"),
         ({"parameters": [None], "mode": "generic"}, "generic", "$1"),
     ],
@@ -343,7 +322,11 @@ def test_empty_parameter_list(check):
 @pytest.mark.parametrize(
     ("typ", "first", "second"),
     [
-        ("uuid", "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"),
+        (
+            "uuid",
+            "00000000-0000-0000-0000-000000000001",
+            "00000000-0000-0000-0000-000000000002",
+        ),
         ("numeric", "1.25", "2.50"),
     ],
 )
@@ -358,12 +341,17 @@ def test_scalar_partition_key(check, typ, first, second):
         {
             "name": name,
             "columns": columns,
-            "partition_parent": {"name": "items", "bounds": f"FOR VALUES IN ('{value}')"},
+            "partition_parent": {
+                "name": "items",
+                "bounds": f"FOR VALUES IN ('{value}')",
+            },
         }
         for name, value in [("first_item", first), ("second_item", second)]
     ]
     result = check(
-        "SELECT k FROM items WHERE k = $1", {"relations": [parent, *leaves]}, parameters=[second]
+        "SELECT k FROM items WHERE k = $1",
+        {"relations": [parent, *leaves]},
+        parameters=[second],
     )
     assert result["explain"][0]["Plan"]["Relation Name"] == "second_item"
 
@@ -389,14 +377,17 @@ def partition_tree():
             "rows": 50,
             "pages": 1,
             "columns": part["columns"],
-            "partition_parent": {"name": "events", "bounds": f"FOR VALUES FROM ({i}) TO ({i + 1})"},
+            "partition_parent": {
+                "name": "events",
+                "bounds": f"FOR VALUES FROM ({i}) TO ({i + 1})",
+            },
         }
         for i in range(2)
     ]
     return [part, *leaves]
 
 
-def test_partition_pruning_and_indexes(check, partition_tree):
+def test_partition_pruning_and_indexes(check, apply, partition_tree):
     part, *leaves = partition_tree
     pruned = check("SELECT * FROM events WHERE day = 1", {"relations": [part, *leaves]})
     assert pruned["explain"][0]["Plan"]["Relation Name"] == "events_1"
@@ -407,10 +398,7 @@ def test_partition_pruning_and_indexes(check, partition_tree):
     tree = {"relations": child_indexes, "settings": {"enable_seqscan": "off"}}
     candidate = check(
         "SELECT * FROM events WHERE day = 1",
-        tree,
-        hypothetical_indexes=[
-            "CREATE INDEX by_day ON public.events (day) WHERE day IS NOT NULL",
-        ],
+        apply(tree, "CREATE INDEX by_day ON public.events (day) WHERE day IS NOT NULL"),
     )
     chosen = candidate["explain"][0]["Plan"]
     assert any(
@@ -418,10 +406,7 @@ def test_partition_pruning_and_indexes(check, partition_tree):
     )
     only = check(
         "SELECT * FROM events WHERE day = 1",
-        tree,
-        hypothetical_indexes=[
-            "CREATE INDEX by_day ON ONLY public.events (day)",
-        ],
+        apply(tree, "CREATE INDEX by_day ON ONLY public.events (day)"),
     )
     assert only["explain"][0]["Plan"]["Node Type"] == "Seq Scan"
 
@@ -449,12 +434,12 @@ def test_partition_strategy(check, partition_tree, strategy, bounds, predicate):
     assert chosen["explain"][0]["Plan"]["Relation Name"] in {"events_0", "events_1"}
 
 
-def test_overlapping_partitions(major, partition_tree):
+def test_overlapping_partitions(check, partition_tree):
     partition_tree[2]["partition_parent"]["bounds"] = partition_tree[1]["partition_parent"][
         "bounds"
     ]
     with pytest.raises(PlanError, match="overlap"):
-        plan("SELECT * FROM events", version=major, snapshot={"relations": partition_tree})
+        check("SELECT * FROM events", {"relations": partition_tree})
 
 
 def test_source_spans_and_decisions(check, indexed_snapshot):
@@ -503,7 +488,11 @@ def test_text_explain_precision_and_quoted_identifiers(major, cases):
         'sales$2026 (cost=old)"!',
         "q/1",
     )
-    assert (node.startup_cost, node.total_cost, node.plan_rows) == (12345.67, 154327.45, 12345678)
+    assert (node.startup_cost, node.total_cost, node.plan_rows) == (
+        12345.67,
+        154327.45,
+        12345678,
+    )
     assert (node.properties["Actual Startup Time"], node.actual_total_time) == (
         12.345678,
         98.765432,
@@ -516,6 +505,6 @@ def test_text_explain_precision_and_quoted_identifiers(major, cases):
     cases.append({"request": {"explain": text}, "result": imported.to_dict()})
 
 
-def test_empty_catalog(major):
+def test_empty_catalog(check):
     with pytest.raises(PlanError, match="does not exist"):
-        plan("SELECT * FROM orders", version=major)
+        check("SELECT * FROM orders", {})

@@ -17,7 +17,10 @@ def page(pytestconfig):
 
     # Serve files from the installed package, with no development server or bundler.
     handler = functools.partial(SimpleHTTPRequestHandler, directory=package)
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as http, sync_playwright() as playwright:
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), handler) as http,
+        sync_playwright() as playwright,
+    ):
         server = threading.Thread(target=http.serve_forever, daemon=True)
         server.start()
         try:
@@ -67,7 +70,16 @@ def test_packaged_worker(page, major, release):
     baseline = page.evaluate("args => window.plan(...args)", [major, request])["result"]
     assert baseline["version"] == release
     assert baseline["explain"][0]["Plan"]["Node Type"] == "Seq Scan"
-    request["hypothetical_indexes"] = ["CREATE INDEX test_id ON public.orders (id)"]
+    request["snapshot"] = page.evaluate(
+        "args => window.plan(...args)",
+        [
+            major,
+            {
+                "apply": "CREATE INDEX test_id ON public.orders (id)",
+                "snapshot": snapshot,
+            },
+        ],
+    )["result"]
     scenario = page.evaluate("args => window.plan(...args)", [major, request])["result"]
     assert "Index" in scenario["explain"][0]["Plan"]["Node Type"]
     error = page.evaluate("args => window.plan(...args)", [major, {"sql": "SELECT * FROM orders"}])

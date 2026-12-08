@@ -9,13 +9,15 @@ import pgwhatif
 
 def check(major, name, rows):
     snapshot = pgwhatif.Snapshot(
-        relations=[pgwhatif.Relation(name, [pgwhatif.Column("id", "integer")], rows=rows, pages=40)]
+        version=major,
+        relations=[
+            pgwhatif.Relation(name, [pgwhatif.Column("id", "integer")], rows=rows, pages=40)
+        ],
     )
     sql = f"SELECT id FROM {name} WHERE id = $1"
     idx = f"CREATE INDEX candidate ON public.{name} (id)"
-    assert pgwhatif.describe_index(idx, version=major).table == name
     opts = {"snapshot": snapshot, "version": major}
-    result = pgwhatif.plan(sql, hypothetical_indexes=[idx], **opts)
+    result = pgwhatif.plan(sql, snapshot=snapshot.apply(idx))
     assert result.origin == "simulated"
     assert "Execution Time" not in result.explain.properties
     assert pgwhatif.plan(result.explain, version=major).origin == "observed"
@@ -67,7 +69,10 @@ def test_large_partition_request_recovers(majors, pytestconfig):
 @pytest.mark.parametrize(
     ("sql", "expected"),
     [
-        ("WITH a AS (SELECT * FROM a), b AS (SELECT * FROM a) SELECT * FROM b", [{"name": "a"}]),
+        (
+            "WITH a AS (SELECT * FROM a), b AS (SELECT * FROM a) SELECT * FROM b",
+            [{"name": "a"}],
+        ),
         (
             "WITH RECURSIVE a AS (SELECT * FROM b), b AS (SELECT * FROM public.a) SELECT * FROM a",
             [{"name": "a", "schema": "public"}],

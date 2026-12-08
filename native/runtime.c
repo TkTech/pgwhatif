@@ -129,7 +129,7 @@ char *pgwhatif_heap_strdup(const char *s)
 
 unsigned pgwhatif_abi_version(void)
 {
-    return 2;
+    return 3;
 }
 
 char *pgwhatif_request(const char *input)
