@@ -7,55 +7,64 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+pytestmark = pytest.mark.skipif(
+    "config.getoption('--browser-package') is None", reason="requires --browser-package"
+)
 
-@pytest.fixture(scope="module")
-def page(pytestconfig):
-    package = pytestconfig.getoption("--browser-package")
-    if package is None:
-        pytest.skip("requires --browser-package")
-    from playwright.sync_api import sync_playwright
 
-    # Serve files from the installed package, with no development server or bundler.
-    handler = functools.partial(SimpleHTTPRequestHandler, directory=package)
-    with (
-        ThreadingHTTPServer(("127.0.0.1", 0), handler) as http,
-        sync_playwright() as playwright,
-    ):
+@pytest.fixture(scope="session")
+def browser_type_launch_args(browser_type_launch_args, browser_name):
+    if browser_name == "chromium" and (path := os.environ.get("CHROMIUM_PATH")):
+        return {**browser_type_launch_args, "executable_path": path}
+    return browser_type_launch_args
+
+
+@pytest.fixture(scope="session")
+def base_url(pytestconfig):
+    handler = functools.partial(
+        SimpleHTTPRequestHandler, directory=pytestconfig.getoption("--browser-package")
+    )
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as http:
         server = threading.Thread(target=http.serve_forever, daemon=True)
         server.start()
         try:
-            browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
-            page = browser.new_page()
-            page.set_default_timeout(30_000)
-            page.goto(f"http://127.0.0.1:{http.server_port}/")
-            page.evaluate("""() => {
-                const worker = new Worker('/worker.mjs', {type: 'module'});
-                let nextId = 0;
-                window.plan = (version, request) => new Promise((resolve, reject) => {
-                    const id = ++nextId;
-                    const timer = setTimeout(() => reject(new Error('Worker timed out')), 30000);
-                    worker.onerror = e => { clearTimeout(timer); reject(new Error(e.message)); };
-                    worker.onmessage = ({data}) => {
-                        clearTimeout(timer);
-                        if (data.id !== id) reject(new Error('Incorrect response id'));
-                        else resolve(data);
-                    };
-                    worker.postMessage({id, version, request});
-                });
-            }""")
-            yield page
-            browser.close()
+            yield f"http://127.0.0.1:{http.server_port}/"
         finally:
             http.shutdown()
             server.join()
 
 
-def test_unsupported_major(page):
-    response = page.evaluate("() => window.plan(0, {sql: 'SELECT 1'})")
+@pytest.fixture
+def plan(page):
+    page.goto("/")
+    page.evaluate("""() => {
+        const worker = new Worker('/worker.mjs', {type: 'module'});
+        let nextId = 0;
+        window.plan = (version, request) => new Promise((resolve, reject) => {
+            const id = ++nextId;
+            const timer = setTimeout(() => reject(new Error('Worker timed out')), 30000);
+            worker.onerror = e => { clearTimeout(timer); reject(new Error(e.message)); };
+            worker.onmessage = ({data}) => {
+                clearTimeout(timer);
+                if (data.id !== id) reject(new Error('Incorrect response id'));
+                else resolve(data);
+            };
+            worker.postMessage({id, version, request});
+        });
+    }""")
+
+    def request(version, payload):
+        return page.evaluate("args => window.plan(...args)", [version, payload])
+
+    return request
+
+
+def test_unsupported_major(plan):
+    response = plan(0, {"sql": "SELECT 1"})
     assert response["error"] == "Unsupported PostgreSQL major"
 
 
-def test_packaged_worker(page, major, release):
+def test_packaged_worker(plan, major, release):
     snapshot = {
         "relations": [
             {
@@ -67,34 +76,23 @@ def test_packaged_worker(page, major, release):
         ]
     }
     request = {"sql": "SELECT id FROM orders WHERE id = $1", "snapshot": snapshot}
-    baseline = page.evaluate("args => window.plan(...args)", [major, request])["result"]
+    baseline = plan(major, request)["result"]
     assert baseline["version"] == release
     assert baseline["explain"][0]["Plan"]["Node Type"] == "Seq Scan"
-    request["snapshot"] = page.evaluate(
-        "args => window.plan(...args)",
-        [
-            major,
-            {
-                "apply": "CREATE INDEX test_id ON public.orders (id)",
-                "snapshot": snapshot,
-            },
-        ],
+    request["snapshot"] = plan(
+        major, {"apply": "CREATE INDEX test_id ON public.orders (id)", "snapshot": snapshot}
     )["result"]
-    scenario = page.evaluate("args => window.plan(...args)", [major, request])["result"]
+    scenario = plan(major, request)["result"]
     assert "Index" in scenario["explain"][0]["Plan"]["Node Type"]
-    error = page.evaluate("args => window.plan(...args)", [major, {"sql": "SELECT * FROM orders"}])
+    error = plan(major, {"sql": "SELECT * FROM orders"})
     assert "does not exist" in error["error"]
 
 
-def test_worker_inspects_sql_without_catalog(page, major):
+def test_worker_inspects_sql_without_catalog(plan, major):
     sql = "WITH items AS (SELECT id FROM public.orders) SELECT id FROM items"
-    refs = page.evaluate(
-        "args => window.plan(...args)", [major, {"sql": sql, "references_only": True}]
-    )
+    refs = plan(major, {"sql": sql, "references_only": True})
     assert refs["result"] == [{"name": "orders", "schema": "public"}]
-    spans = page.evaluate(
-        "args => window.plan(...args)", [major, {"sql": sql, "source_only": True}]
-    )
+    spans = plan(major, {"sql": sql, "source_only": True})
     text = sql.encode()
     assert {
         text[span["start"] : span["end"]] for span in spans["result"] if span["kind"] == "relation"
