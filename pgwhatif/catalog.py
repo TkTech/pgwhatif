@@ -1,7 +1,11 @@
 """Inputs for the planner's synthetic catalog. Omitted estimates use PostgreSQL defaults."""
 
-from dataclasses import dataclass, field
-from typing import Any, Literal
+import json
+import math
+from collections.abc import Iterator
+from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass
+from functools import cache
+from typing import Any, Literal, Self, cast, get_args, get_origin
 
 
 @dataclass(slots=True, kw_only=True)
@@ -16,6 +20,7 @@ class ColumnStats:
 class Column(ColumnStats):
     name: str
     type: str
+    _: KW_ONLY
     nullable: bool | None = None
     inherited_stats: ColumnStats | None = None
     default_expr: str | None = None
@@ -42,6 +47,7 @@ class IndexDefinition(_IndexSize):
     """A CREATE INDEX statement for a catalog or hypothetical index."""
 
     definition: str
+    _: KW_ONLY
     name: str | None = None
     primary: bool | None = None
     immediate: bool | None = None
@@ -54,6 +60,7 @@ class Index(_IndexSize):
 
     name: str
     columns: list[str]
+    _: KW_ONLY
     method: str | None = None
     unique: bool | None = None
     primary: bool | None = None
@@ -70,6 +77,7 @@ class PartitionKey:
 class PartitionParent:
     name: str
     bounds: str
+    _: KW_ONLY
     schema: str | None = None
 
 
@@ -78,6 +86,7 @@ class ForeignKey:
     columns: list[str]
     ref_relation: str
     ref_columns: list[str]
+    _: KW_ONLY
     ref_schema: str | None = None
     name: str | None = None
     ref_index: str | None = None
@@ -105,6 +114,7 @@ class ExtendedStatistics:
     """
 
     columns: list[str]
+    _: KW_ONLY
     ndistinct: list[DistinctCount] = field(default_factory=list)
     dependencies: list[FunctionalDependency] = field(default_factory=list)
     inherited: bool = False
@@ -113,6 +123,7 @@ class ExtendedStatistics:
 @dataclass(slots=True)
 class Check:
     expression: str
+    _: KW_ONLY
     name: str | None = None
     validated: bool = True
     no_inherit: bool = False
@@ -122,6 +133,7 @@ class Check:
 class Relation:
     name: str
     columns: list[Column]
+    _: KW_ONLY
     schema: str | None = None
     rows: float | None = None
     pages: int | None = None
@@ -136,6 +148,41 @@ class Relation:
     foreign_keys: list[ForeignKey] | None = None
     extended_statistics: list[ExtendedStatistics] | None = None
 
+    def column(self, name: str) -> Column:
+        """Return this relation's mutable column with the exact catalog name."""
+        matches = [column for column in self.columns if column.name == name]
+        if not matches:
+            raise KeyError(f"No column named {name!r} on relation {self.name!r}")
+        if len(matches) > 1:
+            raise KeyError(f"Ambiguous column {name!r} on relation {self.name!r}")
+        return matches[0]
+
+    def resize(self, rows: float, *, pages: int | None = None) -> None:
+        """Override the heap's row estimate in place, clearing any captured catalog density.
+
+        Captured catalog density takes precedence over the raw rows field during planning.
+        Omit pages to keep the current heap size. Explicit index estimates remain independent.
+        """
+        if self.partition_by is not None:
+            raise ValueError("Resize individual partitions of a partitioned table.")
+        self.rows = rows
+        self.catalog_tuples = None
+        self.catalog_pages = None
+        if pages is not None:
+            self.pages = pages
+            if self.all_visible_pages is not None:
+                self.all_visible_pages = min(self.all_visible_pages, pages)
+
+
+def _named_match[T](kind: str, name: str, schema: str | None, matches: list[tuple[str, T]]) -> T:
+    if not matches:
+        location = f" in schema {schema!r}" if schema is not None else ""
+        raise KeyError(f"No {kind} named {name!r}{location}")
+    if len(matches) > 1:
+        schemas = ", ".join(repr(namespace) for namespace, _ in matches)
+        raise KeyError(f"Ambiguous {kind} {name!r}. Matching schemas: {schemas}")
+    return matches[0][1]
+
 
 @dataclass(slots=True, kw_only=True)
 class Snapshot:
@@ -147,15 +194,36 @@ class Snapshot:
     as_of_unix_ms: int | None = None
     database_collation: str | None = None
 
+    def to_json(self) -> str:
+        """Serialize this catalog as a format-1 JSON document."""
+        return _dump_json(self)
+
+    @classmethod
+    def from_json(cls, data: str | bytes | bytearray) -> Self:
+        """Load a format-1 catalog. Missing format means 1. Invalid documents raise ValueError."""
+        return cls._decode(json.loads(data))
+
+    @classmethod
+    def _decode(cls, document: object) -> Self:
+        return cast(Self, _decode_value(cls, document, "snapshot"))
+
+    def _scoped_relations(self, schema: str | None) -> Iterator[tuple[str, Relation]]:
+        for relation in self.relations:
+            namespace = relation.schema if relation.schema is not None else "public"
+            if schema is None or namespace == schema:
+                yield namespace, relation
+
+    def relation(self, name: str, *, schema: str | None = None) -> Relation:
+        """Return a mutable relation from this snapshot. Use schema for ambiguous catalog names."""
+        matches = [(ns, rel) for ns, rel in self._scoped_relations(schema) if rel.name == name]
+        return _named_match("relation", name, schema, matches)
+
     def index(self, name: str, *, schema: str | None = None) -> Index | IndexDefinition:
         """Look up a mutable index by its exact catalog name. Qualify ambiguous names with schema."""
         from . import describe_index, versions
 
         matches = []
-        for relation in self.relations:
-            namespace = relation.schema if relation.schema is not None else "public"
-            if schema is not None and namespace != schema:
-                continue
+        for namespace, relation in self._scoped_relations(schema):
             for index in relation.indexes or ():
                 index_name = index.name
                 if index_name is None and isinstance(index, IndexDefinition):
@@ -164,13 +232,7 @@ class Snapshot:
                 if index_name == name:
                     matches.append((namespace, index))
 
-        if not matches:
-            location = f" in schema {schema!r}" if schema is not None else ""
-            raise KeyError(f"No index named {name!r}{location}")
-        if len(matches) > 1:
-            schemas = ", ".join(repr(namespace) for namespace, _ in matches)
-            raise KeyError(f"Ambiguous index {name!r}. Matching schemas: {schemas}")
-        return matches[0][1]
+        return _named_match("index", name, schema, matches)
 
     def apply(self, sql: str) -> "Snapshot":
         """Return an independent snapshot after applying the DDL in order."""
@@ -179,48 +241,57 @@ class Snapshot:
         major = self.version if self.version is not None else versions[-1]
         if major not in versions:
             raise ValueError(f"Unsupported PostgreSQL major {major!r}. Choose one of {versions}.")
-        return Snapshot.from_dict(_request({"apply": sql, "snapshot": self}, major))
+        return self._decode(_request({"apply": sql, "snapshot": self}, major))
 
-    @classmethod
-    def from_dict(cls, document: dict[str, Any]) -> "Snapshot":
-        """Decode a materialized catalog, including nested statistics and indexes."""
 
-        def relation(row: dict[str, Any]) -> Relation:
-            data = dict(row)
-            data["columns"] = []
-            for col in row["columns"]:
-                if (stats := col.get("inherited_stats")) is not None:
-                    col = dict(col, inherited_stats=ColumnStats(**stats))
-                data["columns"].append(Column(**col))
-            if row.get("checks") is not None:
-                data["checks"] = [Check(**c) for c in row["checks"]]
-            if row.get("indexes") is not None:
-                data["indexes"] = [
-                    (IndexDefinition if "definition" in i else Index)(**i) for i in row["indexes"]
-                ]
-            for key, model in [
-                ("partition_by", PartitionKey),
-                ("partition_parent", PartitionParent),
-            ]:
-                if row.get(key) is not None:
-                    data[key] = model(**row[key])
-            if row.get("foreign_keys") is not None:
-                data["foreign_keys"] = [ForeignKey(**fk) for fk in row["foreign_keys"]]
-            if row.get("extended_statistics") is not None:
-                data["extended_statistics"] = [
-                    ExtendedStatistics(
-                        **{
-                            **s,
-                            "ndistinct": [DistinctCount(**n) for n in s.get("ndistinct", [])],
-                            "dependencies": [
-                                FunctionalDependency(**d) for d in s.get("dependencies", [])
-                            ],
-                        }
-                    )
-                    for s in row["extended_statistics"]
-                ]
-            return Relation(**data)
+def _encode(value: object) -> dict[str, object]:
+    if not is_dataclass(value) or isinstance(value, type):
+        raise TypeError(f"Cannot encode {type(value).__name__} as planner JSON")
+    # Visit nested tables on demand, including large partition hierarchies.
+    return {f.name: v for f in fields(value) if (v := getattr(value, f.name)) is not None}
 
-        data = dict(document)
-        data["relations"] = [relation(r) for r in document.get("relations", [])]
-        return cls(**data)
+
+def _dump_json(value: object) -> str:
+    return json.dumps(value, default=_encode, allow_nan=False, separators=(",", ":"))
+
+
+@cache
+def _field_types(model: type[Any]) -> dict[str, Any]:
+    return {f.name: f.type for f in fields(model)}
+
+
+def _decode_value(model: Any, value: Any, path: str) -> Any:
+    """Read the snapshot's dataclass fields from either saved JSON or a native DDL response."""
+    args = get_args(model)
+    if type(None) in args:
+        if value is None:
+            return None
+        return _decode_value(args[0], value, path)
+    if model == (Index | IndexDefinition):
+        model = IndexDefinition if isinstance(value, dict) and "definition" in value else Index
+    if is_dataclass(model) and isinstance(model, type):
+        if not isinstance(value, dict):
+            raise ValueError(f"{path} must be an object")
+        types = _field_types(model)
+        for key in value:
+            if key not in types:
+                raise ValueError(f"Unknown field {path}.{key}")
+        kwargs = {k: _decode_value(types[k], v, f"{path}.{k}") for k, v in value.items()}
+        try:
+            return model(**kwargs)
+        except TypeError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+    origin = get_origin(model)
+    if origin is list and isinstance(value, list):
+        return [_decode_value(args[0], item, f"{path}[{i}]") for i, item in enumerate(value)]
+    if origin is dict and isinstance(value, dict):
+        return {k: _decode_value(args[1], v, f"{path}[{k!r}]") for k, v in value.items()}
+    if origin is Literal:
+        if any(type(value) is type(v) and value == v for v in args):
+            return value
+        raise ValueError(f"{path} must be one of {args!r}, got {value!r}")
+    if model is float and (type(value) is int or type(value) is float and math.isfinite(value)):
+        return value
+    if model in (str, int, bool) and type(value) is model:
+        return value
+    raise ValueError(f"{path}: expected {model}, got {type(value).__name__}")

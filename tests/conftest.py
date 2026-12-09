@@ -78,12 +78,12 @@ def cases(major, pytestconfig):
 
 @pytest.fixture
 def check(major, release, cases):
-    from pgwhatif import PlanError, plan
+    from pgwhatif import PlanError, PlanResult, _request
 
     def check_plan(sql, snapshot, **kwargs):
         request = {"sql": sql, "snapshot": snapshot, **kwargs}
         try:
-            result = plan(sql, snapshot=snapshot, version=major, **kwargs).to_dict()
+            result = PlanResult._decode(_request(request, major)).to_dict()
         except PlanError as error:
             cases.append({"request": request, "error": str(error)})
             raise

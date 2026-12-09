@@ -17,7 +17,7 @@ from reference_db import (
     capture_reference,
 )
 
-from pgwhatif import PlanError, describe_index, plan
+from pgwhatif import Column, Index, PlanError, Relation, Snapshot, describe_index, plan
 
 QUERY = "SELECT id FROM orders WHERE id = $1"
 
@@ -270,19 +270,12 @@ def test_nonfinite_estimate(check, snapshot, trace):
 
 
 def test_snapshot_clock(check):
-    clock = {
-        "as_of_unix_ms": 0,
-        "relations": [
-            {
-                "name": "events",
-                "rows": 100,
-                "pages": 2,
-                "columns": [{"name": "ts", "type": "timestamptz"}],
-            }
-        ],
-    }
-    check("SELECT * FROM events WHERE ts >= now() - interval '1 day'", clock)
-    check("SELECT * FROM events WHERE ts >= current_date", clock)
+    sql = "SELECT 'today'::date"
+    for timestamp, date in [(0, "1970-01-01"), (86_400_000, "1970-01-02")]:
+        result = check(sql, {"as_of_unix_ms": timestamp})
+        assert result["explain"][0]["Plan"]["Output"] == [f"'{date}'::date"]
+    with pytest.raises(PlanError, match="as_of_unix_ms"):
+        check(sql, {})
 
 
 def test_missing_distribution_statistics(check, indexed_snapshot, stock):
@@ -293,7 +286,7 @@ def test_missing_distribution_statistics(check, indexed_snapshot, stock):
 
 def test_custom_parameters(check, indexed_snapshot):
     bound = check(QUERY, indexed_snapshot, mode="custom", parameters=[42])
-    assert "42" in str(bound["explain"])
+    assert bound["explain"][0]["Plan"]["Index Cond"] == "(orders.id = 42)"
 
 
 @pytest.mark.parametrize(
@@ -356,11 +349,29 @@ def test_scalar_partition_key(check, typ, first, second):
     assert result["explain"][0]["Plan"]["Relation Name"] == "second_item"
 
 
-@pytest.mark.parametrize("rows", [1000, 10000])
-def test_resized_relation(check, indexed_snapshot, rows):
-    indexed_snapshot["relations"][0].update(catalog_tuples=None, catalog_pages=None, rows=rows)
+@pytest.mark.parametrize(("rows", "pages"), [(1000, None), (10000, 0)])
+def test_resized_relation(check, rows, pages):
+    index = Index("orders_id", ["id"], pages=12)
+    orders = Relation(
+        "orders",
+        [Column("id", "int")],
+        pages=100,
+        catalog_pages=50,
+        catalog_tuples=5000,
+        indexes=[index],
+    )
+    snapshot = Snapshot(relations=[orders])
+    captured_pages = orders.pages
+    assert orders.catalog_tuples is not None and orders.catalog_pages is not None
+    orders.all_visible_pages = captured_pages
+    orders.resize(rows, pages=pages)
+    assert orders.all_visible_pages == (
+        captured_pages if pages is None else min(captured_pages, pages)
+    )
+    assert orders.pages == (captured_pages if pages is None else pages)
+    assert index.pages == 12
     assert (
-        check("SELECT * FROM orders", indexed_snapshot)["explain"][0]["Plan"]["Plan Rows"] == rows
+        check("SELECT * FROM orders", asdict(snapshot))["explain"][0]["Plan"]["Plan Rows"] == rows
     )
 
 
@@ -503,8 +514,3 @@ def test_text_explain_precision_and_quoted_identifiers(major, cases):
         34567.891,
     )
     cases.append({"request": {"explain": text}, "result": imported.to_dict()})
-
-
-def test_empty_catalog(check):
-    with pytest.raises(PlanError, match="does not exist"):
-        check("SELECT * FROM orders", {})

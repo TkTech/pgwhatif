@@ -8,7 +8,6 @@ import json
 import re
 import sys
 from collections.abc import Sequence
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -26,6 +25,7 @@ from .catalog import (
     PartitionParent,
     Relation,
     Snapshot,
+    _dump_json,
 )
 from .results import (
     ComparisonEvent,
@@ -111,16 +111,9 @@ def _engine(major: int) -> ctypes.CDLL:
     return engine
 
 
-def _encode(value: object) -> dict[str, object]:
-    if not is_dataclass(value) or isinstance(value, type):
-        raise TypeError(f"Cannot encode {type(value).__name__} as planner JSON")
-    # Let the encoder visit nested tables on demand, including large partition hierarchies.
-    return {f.name: v for f in fields(value) if (v := getattr(value, f.name)) is not None}
-
-
 def _request(request: dict[str, object], major: int) -> dict[str, Any]:
     engine = _engine(major)
-    payload = json.dumps(request, allow_nan=False, default=_encode).encode("utf-8")
+    payload = _dump_json(request).encode("utf-8")
     address = engine.pgwhatif_request(payload)
     if not address:
         raise MemoryError("Unable to allocate the planner response.")
@@ -144,7 +137,7 @@ def plan(
     source: str | JSONObject | list[JSONObject] | Explain,
     *,
     version: int | None = None,
-    snapshot: Snapshot | JSONObject | None = None,
+    snapshot: Snapshot | None = None,
     sql: str | None = None,
     explain: str | JSONObject | list[JSONObject] | Explain | None = None,
     parameter_types: Sequence[str] | None = None,
@@ -157,12 +150,15 @@ def plan(
     Select the engine from version, then snapshot.version, then the latest shipped
     major. To replan an imported EXPLAIN tree, supply the original SQL via sql.
     """
-    snapshot_version = (
-        snapshot.version if isinstance(snapshot, Snapshot) else (snapshot or {}).get("version")
-    )
-    major = version if version is not None else snapshot_version
+    if snapshot is not None and not isinstance(snapshot, Snapshot):
+        raise TypeError("snapshot must be a pgwhatif.Snapshot")
+    major = version
     if major is None:
-        major = versions[-1]
+        major = (
+            snapshot.version
+            if snapshot is not None and snapshot.version is not None
+            else versions[-1]
+        )
     if not isinstance(major, int) or major not in versions:
         raise ValueError(f"Unsupported PostgreSQL major {major!r}. Choose one of {versions}.")
     observed = isinstance(source, (list, dict, Explain)) or (

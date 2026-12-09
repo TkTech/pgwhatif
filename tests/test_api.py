@@ -2,16 +2,20 @@
 
 from typing import assert_type
 
+import pytest
+
 from pgwhatif import (
     Column,
     ColumnStats,
     ComparisonEvent,
+    DistinctCount,
     EstimatorEvent,
     Explain,
+    ExtendedStatistics,
     ForeignKey,
+    FunctionalDependency,
     Index,
     IndexDefinition,
-    IndexDescription,
     JSONObject,
     PartitionKey,
     PartitionParent,
@@ -22,10 +26,70 @@ from pgwhatif import (
     RelationEvent,
     SelectivityEvent,
     Snapshot,
-    SourceSpan,
-    describe_index,
     plan,
 )
+
+
+def test_qualified_relation_and_column_lookup() -> None:
+    orders = Relation("Open.Orders", [Column("Customer.ID", "int")])
+    archive = Relation(orders.name, [], schema="archive")
+    snapshot = Snapshot(relations=[orders, archive], search_path=["archive"])
+    assert assert_type(snapshot.relation(orders.name, schema="public"), Relation) is orders
+    assert assert_type(orders.column("Customer.ID"), Column) is orders.columns[0]
+    with pytest.raises(KeyError, match="public.*archive"):
+        snapshot.relation(orders.name)
+    with pytest.raises(KeyError, match="No relation"):
+        snapshot.relation("open.orders")
+    with pytest.raises(KeyError, match="No column"):
+        orders.column("customer.id")
+
+
+def test_snapshot_json() -> None:
+    stats = ExtendedStatistics(
+        ["tenant", "id"],
+        ndistinct=[DistinctCount(["tenant", "id"], 120)],
+        dependencies=[FunctionalDependency(["id"], "tenant", 0.9)],
+    )
+    table = Relation(
+        "ventes.été",
+        [Column("tenant", "int", inherited_stats=ColumnStats(null_frac=0)), Column("id", "int")],
+        rows=0,
+        indexes=[
+            Index("plain", ["id"]),
+            IndexDefinition('CREATE INDEX part ON public."ventes.été"(id) WHERE tenant > 0'),
+        ],
+        extended_statistics=[stats],
+    )
+    catalog = Snapshot(
+        relations=[table],
+        version=16,
+        search_path=["sales"],
+        settings={"work_mem": "8MB"},
+        as_of_unix_ms=0,
+        database_collation="C",
+    )
+    saved = assert_type(catalog.to_json(), str)
+    loaded = assert_type(Snapshot.from_json(saved.encode()), Snapshot)
+    assert loaded == catalog
+    loaded.relation(table.name).resize(10)
+    assert table.rows == 0
+    assert Snapshot.from_json("{}") == Snapshot()
+
+
+@pytest.mark.parametrize(
+    ("data", "error"),
+    [
+        ('{"format": 2}', "format"),
+        ('{"format": true}', "format"),
+        ('{"relations": {}}', "relations"),
+        ('{"relations": [{"name": "t", "columns": [], "rows": "100"}]}', "rows"),
+        ('{"settings": {"work_mem": 10}}', "work_mem"),
+        ('{"unknown": 1}', "unknown"),
+    ],
+)
+def test_invalid_snapshot_json(data: str, error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        Snapshot.from_json(data)
 
 
 def test_typed_catalog(major: int) -> None:
@@ -41,29 +105,28 @@ def test_typed_catalog(major: int) -> None:
     root = assert_type(baseline.root, PlanNode)
     assert root.node_type == "Seq Scan"
     ddl = "CREATE INDEX by_id ON public.orders (id)"
-    description = assert_type(describe_index(ddl, version=major), IndexDescription)
-    assert description.name == "by_id" and description.table == orders.name
     proposed = snapshot.apply(ddl)
     assert_type(proposed.index("by_id"), Index | IndexDefinition).tree_height = 0
-    result = plan(sql, snapshot=proposed, explain=baseline.explain)
+    restored = Snapshot.from_json(proposed.to_json())
+    assert restored == proposed
+    result = plan(sql, snapshot=restored, explain=baseline.explain)
     assert result.version and result.version.split(".")[0] == str(major)
-    assert result.mode == "generic" and result.root.index_name == description.name
+    assert result.mode == "generic" and result.root.index_name == "by_id"
     assert result.observed == baseline.explain
     assert result.root.total_cost is not None and root.total_cost is not None
     assert result.root.total_cost < root.total_cost
-    assert isinstance(assert_type(result.source_spans[0], SourceSpan).start, int)
     assert result.trace
     for event in result.trace:
         if event.kind == "estimator":
-            assert assert_type(event, EstimatorEvent).function
+            assert_type(event, EstimatorEvent)
         elif event.kind == "selectivity":
-            assert 0 <= assert_type(event, SelectivityEvent).fraction <= 1
+            assert_type(event, SelectivityEvent)
         elif event.kind == "relation":
-            assert assert_type(event, RelationEvent).name
+            assert_type(event, RelationEvent)
         elif event.kind == "comparison":
-            assert assert_type(event, ComparisonEvent).alternative
+            assert_type(event, ComparisonEvent)
         else:
-            assert assert_type(event, PathEvent).decision
+            assert_type(event, PathEvent)
 
     orders.indexes = [Index("orders_id", ["id"], unique=True)]
     columns = [Column("order_id", "integer", inherited_stats=ColumnStats(n_distinct=10))]

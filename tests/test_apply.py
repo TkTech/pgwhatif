@@ -1,6 +1,3 @@
-import json
-from dataclasses import asdict
-
 import pytest
 
 from pgwhatif import Column, IndexDefinition, PlanError, Relation, Snapshot, plan
@@ -35,9 +32,8 @@ def test_apply_round_trip(major):
     )
     ddl = 'CREATE INDEX "by V" ON sales."Orders" (v);'
     proposed = original.apply(ddl)
-    restored = Snapshot.from_dict(json.loads(json.dumps(asdict(proposed))))
-    assert restored == proposed and len(original.relations[0].indexes) == 1
-    result = plan('INSERT INTO sales."Orders" (id) VALUES (1)', snapshot=restored)
+    assert len(original.relations[0].indexes) == 1
+    result = plan('INSERT INTO sales."Orders" (id) VALUES (1)', snapshot=proposed)
     assert result.root.children[0].properties["Output"] == ["'1'::bigint", "4"]
     with pytest.raises(PlanError, match="statement 2.*constraint"):
         proposed.apply('DROP INDEX sales."by V"; DROP INDEX sales."Orders_pkey"')
@@ -52,6 +48,8 @@ def test_partition_indexes_follow_the_parent(major):
         CREATE INDEX already_here ON public.recent(n);
         CREATE INDEX by_day ON public.events(n)
     """)
+    with pytest.raises(ValueError, match="individual partitions"):
+        snapshot.relation("events").resize(10_000)
     with pytest.raises(PlanError, match="partition key"):
         snapshot.apply("CREATE UNIQUE INDEX by_label ON public.events(label)")
     for name in ("already_here", "archive_n_idx"):
@@ -102,23 +100,10 @@ def test_unsupported_ddl(apply, clause, reason):
 
 
 def test_captured_serial_default_is_lazy(major):
-    snapshot = Snapshot.from_dict(
-        {
-            "version": major,
-            "relations": [
-                {
-                    "name": "orders",
-                    "columns": [
-                        {
-                            "name": "id",
-                            "type": "int",
-                            "default_expr": "nextval('orders_id_seq'::regclass)",
-                        }
-                    ],
-                }
-            ],
-        }
-    ).apply("CREATE INDEX by_id ON public.orders(id)")
+    column = Column("id", "int", default_expr="nextval('orders_id_seq'::regclass)")
+    snapshot = Snapshot(version=major, relations=[Relation("orders", [column])]).apply(
+        "CREATE INDEX by_id ON public.orders(id)"
+    )
     for sql in ["SELECT id FROM orders", "INSERT INTO orders(id) VALUES (1)"]:
         assert plan(sql, snapshot=snapshot).root
     with pytest.raises(PlanError, match="default for orders.id"):

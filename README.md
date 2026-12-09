@@ -18,20 +18,27 @@ python -m pip install pgwhatif
 
 This example compares a generic plan before and after adding an index:
 ```python
-from pgwhatif import Column, Relation, Snapshot, plan
+from pgwhatif import Snapshot, plan
 
-snapshot = Snapshot(
-    version=16,
-    relations=[Relation("orders", [Column("id", "bigint", n_distinct=-1)], rows=10_000, pages=100)],
+snapshot = Snapshot(version=16).apply("CREATE TABLE public.orders (id bigint)")
+
+# Since we know the size and some statitistics for the orders table, we can
+# explicitly provide them to improve the estimate accuracy.
+orders = snapshot.relation("orders")
+orders.resize(10_000, pages=100)
+orders.column("id").n_distinct = -1
+
+baseline = plan(
+    "SELECT id FROM orders WHERE id = $1",
+    snapshot=snapshot,
 )
-sql = "SELECT id FROM orders WHERE id = $1"
-
-baseline = plan(sql, snapshot=snapshot)
 scenario = plan(
-    sql,
+    "SELECT id FROM orders WHERE id = $1",
     snapshot=snapshot.apply("CREATE INDEX by_id ON public.orders (id)"),
 )
-print(baseline.root.node_type, scenario.root.node_type)  # Seq Scan, Index Only Scan
+
+# First plan is a Seq Scan, 2nd is an Index Only Scan
+print(baseline.root.node_type, scenario.root.node_type)
 ```
 
 Pass EXPLAIN text or JSON to inspect a captured plan. Supply the SQL and
@@ -57,41 +64,48 @@ column statistics in each scenario. It also supplies size estimates for both
 the existing index and the candidate.
 
 ```python
-from dataclasses import replace
+from copy import deepcopy
 from pprint import pp
 
-from pgwhatif import Column, Index, PathEvent, Relation, Snapshot, plan
+from pgwhatif import PathEvent, Snapshot, plan
 
 # Define the schema for the table(s) we're interested in
-orders = Relation(
-    "orders",
-    columns=[
-        Column("id", "bigint", nullable=False, n_distinct=-1),
-        Column("customer_id", "bigint", n_distinct=10_000),
-        Column("status", "text", n_distinct=4, avg_width=8),
-    ],
-    schema="public",
-    rows=1_000_000,
-    pages=12_500,
-    all_visible_pages=11_000,
-    indexes=[Index("orders_customer", ["customer_id"], pages=1_100, tree_height=2)],
-)
-# Define the current/hypothetical state of the catalog
 snapshot = Snapshot(
     version=16,
-    relations=[orders],
-    settings={"random_page_cost": "1.1", "max_parallel_workers_per_gather": "0"},
-)
-sql = "SELECT id FROM public.orders WHERE customer_id = $1 AND status = $2"
+    settings={
+        "random_page_cost": "1.1",
+        "max_parallel_workers_per_gather": "0",
+    },
+).apply("""
+    CREATE TABLE public.orders (id bigint NOT NULL, customer_id bigint, status text);
+    CREATE INDEX orders_customer ON public.orders (customer_id);
+""")
+
+# Since we know the stats for the orders table, we can pass them through.
+orders = snapshot.relation("orders")
+# resize() also overrides the catalog density on a captured relation.
+orders.resize(1_000_000, pages=12_500)
+orders.all_visible_pages = 11_000
+orders.column("id").n_distinct = -1
+orders.column("customer_id").n_distinct = 10_000
+
+status = orders.column("status")
+status.n_distinct = 4
+status.avg_width = 8
+
+existing = snapshot.index("orders_customer")
+existing.pages = 1_100
+existing.tree_height = 2
 
 baseline = plan(
-    sql,
+    "SELECT id FROM public.orders WHERE customer_id = $1 AND status = $2",
     snapshot=snapshot,
     mode="custom",
     parameter_types=["bigint", "text"],
     parameters=[42, "open"],
     trace=False,
 )
+
 proposed = snapshot.apply(
     "CREATE INDEX open_orders ON public.orders (customer_id) INCLUDE (id) WHERE status = 'open'"
 )
@@ -99,25 +113,28 @@ candidate = proposed.index("open_orders")
 candidate.rows = 250_000
 candidate.pages = 960
 candidate.tree_height = 2
+
 # A custom version of the plan, where every parameter is known. Since the
 # planner knows status = 'open', we can see it picks our new open_orders index.
 custom = plan(
-    sql,
+    "SELECT id FROM public.orders WHERE customer_id = $1 AND status = $2",
     snapshot=proposed,
     parameter_types=["bigint", "text"],
     mode="custom",
     parameters=[42, "open"],
     trace=True,
 )
+
 # A generic version of the plan, where we don't know the values of the
 # parameters so we can't use the covering index.
 generic = plan(
-    sql,
+    "SELECT id FROM public.orders WHERE customer_id = $1 AND status = $2",
     snapshot=proposed,
     mode="generic",
     parameter_types=["bigint", "text"],
     trace=False,
 )
+
 # What happens if we removed the existing index? We'll see the plan drop to a
 # sequential scan.
 removed = plan(
@@ -164,7 +181,8 @@ stats = ExtendedStatistics(
     dependencies=[FunctionalDependency(["customer_id"], "status", degree=0.8)],
     ndistinct=[DistinctCount(["customer_id", "status"], count=12_000)],
 )
-with_stats = replace(snapshot, relations=[replace(orders, extended_statistics=[stats])])
+with_stats = deepcopy(snapshot)
+with_stats.relation("orders").extended_statistics = [stats]
 
 filtered = plan(
     sql,

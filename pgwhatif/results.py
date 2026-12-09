@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
+from dataclasses import KW_ONLY, dataclass, field, fields
 from typing import Any, Literal, cast
 
 type JSONValue = str | int | float | bool | None | list[JSONValue] | dict[str, JSONValue]
@@ -25,6 +25,7 @@ class PlanNode:
     """One EXPLAIN operation. properties retains version- and node-specific PostgreSQL fields."""
 
     node_type: str
+    _: KW_ONLY
     children: list[PlanNode] = field(default_factory=list)
     properties: JSONObject = field(default_factory=dict)
 
@@ -90,7 +91,7 @@ class PlanNode:
         node_type = props.pop("Node Type")
         # Keep an explicit empty Plans array when round-tripping observed JSON.
         children = props.pop("Plans") if props.get("Plans") else []
-        return cls(node_type, [cls._decode(child) for child in children], props)
+        return cls(node_type, children=[cls._decode(child) for child in children], properties=props)
 
     def to_dict(self) -> JSONObject:
         result = {**self.properties, "Node Type": self.node_type}
@@ -102,6 +103,7 @@ class PlanNode:
 @dataclass(slots=True)
 class Explain:
     plan: PlanNode
+    _: KW_ONLY
     properties: JSONObject = field(default_factory=dict)
 
     @property
@@ -115,7 +117,7 @@ class Explain:
     @classmethod
     def _decode(cls, document: dict[str, Any]) -> Explain:
         props = document.copy()
-        return cls(PlanNode._decode(props.pop("Plan")), props)
+        return cls(PlanNode._decode(props.pop("Plan")), properties=props)
 
     def to_dict(self) -> JSONObject:
         return {**self.properties, "Plan": self.plan.to_dict()}
@@ -140,6 +142,7 @@ class SourceSpan:
     ]
     start: int
     end: int
+    _: KW_ONLY
     name: str | None = None
     schema: str | None = None
     alias: str | None = None

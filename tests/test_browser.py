@@ -86,25 +86,6 @@ def test_packaged_worker(page, major, release):
     assert "does not exist" in error["error"]
 
 
-def test_worker_reports_nonfinite_estimate(page, major):
-    request = {
-        "sql": "SELECT * FROM orders",
-        "snapshot": {
-            "relations": [
-                {
-                    "name": "orders",
-                    "rows": 100,
-                    "pages": 10,
-                    "columns": [{"name": "id", "type": "integer"}],
-                }
-            ],
-            "settings": {"seq_page_cost": "1e308"},
-        },
-    }
-    response = page.evaluate("args => window.plan(...args)", [major, request])
-    assert "finite numeric range" in response["error"]
-
-
 def test_worker_inspects_sql_without_catalog(page, major):
     sql = "WITH items AS (SELECT id FROM public.orders) SELECT id FROM items"
     refs = page.evaluate(

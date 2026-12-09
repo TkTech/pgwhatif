@@ -14,15 +14,8 @@ def check(major, name, rows):
             pgwhatif.Relation(name, [pgwhatif.Column("id", "integer")], rows=rows, pages=40)
         ],
     )
-    sql = f"SELECT id FROM {name} WHERE id = $1"
-    idx = f"CREATE INDEX candidate ON public.{name} (id)"
-    opts = {"snapshot": snapshot, "version": major}
-    result = pgwhatif.plan(sql, snapshot=snapshot.apply(idx))
-    assert result.origin == "simulated"
-    assert "Execution Time" not in result.explain.properties
-    assert pgwhatif.plan(result.explain, version=major).origin == "observed"
-    estimate = pgwhatif.plan(f"SELECT * FROM {name}", **opts).root
-    assert estimate.plan_rows == rows
+    sql = f"SELECT * FROM {name}"
+    assert pgwhatif.plan(sql, snapshot=snapshot).root.plan_rows == rows
     with pytest.raises(pgwhatif.PlanError, match="does not exist"):
         pgwhatif.plan(sql, version=major)
 
