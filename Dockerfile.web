@@ -20,9 +20,10 @@ COPY --from=postgres --chown=planner:planner / .build/linux/
 RUN make web WEB_DIR=/home/planner/assets \
     && rm -rf .build/sources .build/linux/*/*/wasm-ir .build/linux/*/*/stock
 COPY --from=wheel --chown=planner:planner /pgwhatif-*-manylinux*x86_64.whl /home/planner/wheels/
+COPY --from=wheel /test-requirements.txt /tmp/test-requirements.txt
 RUN python3 -m venv /tmp/consumer \
     && /tmp/consumer/bin/pip install --no-deps --no-index /home/planner/wheels/*.whl \
-    && /tmp/consumer/bin/pip install "pytest>=8.4,<10" \
+    && /tmp/consumer/bin/pip install --require-hashes -r /tmp/test-requirements.txt \
     && /tmp/consumer/bin/python -I -m pytest tests/test_planner.py tests/test_apply.py tests/test_schema_fidelity.py --web-dir /home/planner/assets
 
 FROM scratch

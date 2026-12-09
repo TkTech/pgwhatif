@@ -19,7 +19,8 @@ Issues = "https://github.com/TkTech/pgwhatif/issues"
 dev = ["bump2version==1.0.1", "mypy>=1.12", {include-group = "lint"}, {include-group = "test"}]
 lint = ["ruff==0.17.6", "clang-format==23.1.5", "clang-tidy==23.1.6"]
 test = ["pytest>=8.4,<10"]
-release = ["build", "cibuildwheel==4.3.5"]
+browser-test = [{include-group = "test"}, "playwright"]
+release = ["build", "cibuildwheel==4.3.5", "twine"]
 
 [tool.setuptools]
 packages = ["pgwhatif"]
