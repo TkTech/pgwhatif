@@ -25,6 +25,8 @@ CATALOGS = (
     "pg_class",
     "pg_attribute",
     "pg_constraint",
+    "pg_depend",
+    "pg_trigger",
     "pg_index",
     "pg_statistic",
     "pg_statistic_ext",
@@ -37,6 +39,12 @@ CATALOGS = (
 
 def literal(value):
     return "'" + str(value).replace("'", "''") + "'"
+
+
+def pg_config_path(base: Path, option: str) -> Path:
+    return Path(
+        subprocess.check_output([base / "reference/bin/pg_config", option], text=True).strip()
+    )
 
 
 def generate(base: Path, output: Path):
@@ -56,7 +64,7 @@ def generate(base: Path, output: Path):
                 ),
                 "-fPIC",
                 "-D_GNU_SOURCE",
-                "-I" + str(base / "reference/include/postgresql/server"),
+                "-I" + str(pg_config_path(base, "--includedir-server")),
                 exporter,
                 "-o",
                 module,

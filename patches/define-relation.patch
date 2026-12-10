@@ -1,0 +1,143 @@
+--- a/src/backend/catalog/heap.c
++++ b/src/backend/catalog/heap.c
+@@ -29,4 +29,7 @@
+  */
+ #include "postgres.h"
++#ifdef PGWHATIF_STANDALONE
++#include "pgwhatif.h"
++#endif
+ 
+ #include "access/genam.h"
+@@ -1516,4 +1519,22 @@
+ 		elog(ERROR, "shared relations must be placed in pg_global tablespace");
+ 
++#ifdef PGWHATIF_STANDALONE
++	/* The snapshot owns relation identity and storage. Return the validated
++	 * definition before PostgreSQL chooses a physical file for the heap. */
++	Oid oid = pgwhatif_table_definition(tupdesc, accessmtd, reloptions, cooked_constraints);
++	/* Defaults are already in the descriptor. Publish inherited CHECK rows
++	 * before AddRelationNewConstraints merges the local definition. */
++	List *checks = NIL;
++	ListCell *lc;
++	foreach(lc, cooked_constraints)
++		if (((CookedConstraint *) lfirst(lc))->contype == CONSTR_CHECK)
++			checks = lappend(checks, lfirst(lc));
++	Relation heap = table_open(oid, NoLock);
++	StoreConstraints(heap, checks, is_internal);
++	table_close(heap, NoLock);
++	table_close(pg_class_desc, RowExclusiveLock);
++	return oid;
++#endif
++
+ 	/*
+ 	 * Allocate an OID for the relation, unless we were told what to use.
+--- a/src/backend/catalog/heap.c
++++ b/src/backend/catalog/heap.c
+@@ -3539,4 +3539,8 @@
+ SetRelationNumChecks(Relation rel, int numchecks)
+ {
++#ifdef PGWHATIF_STANDALONE
++	rel->rd_rel->relchecks = numchecks;
++	return;
++#endif
+ 	Relation	relrel;
+ 	HeapTuple	reltup;
+--- a/src/backend/catalog/heap.c
++++ b/src/backend/catalog/heap.c
+@@ -3086,4 +3086,7 @@
+ 	SetRelationNumChecks(rel, numchecks);
+-
+-	return cookedConstraints;
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_table_constraints(cookedConstraints);
++#endif
++
++	return cookedConstraints;
+ }
+@@ -4347,3 +4350,9 @@
+ 
+-	CatalogTupleInsert(pg_partitioned_table, tuple);
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_store_tuple(PartitionedRelationId, tuple);
++	pgwhatif_partition_family(rel);
++	table_close(pg_partitioned_table, RowExclusiveLock);
++	return;
++#endif
++	CatalogTupleInsert(pg_partitioned_table, tuple);
+ 	table_close(pg_partitioned_table, RowExclusiveLock);
+@@ -4452,2 +4461,6 @@
+ {
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_store_bound(rel, parent, bound);
++	return;
++#endif
+ 	Relation	classRel;
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -1213,3 +1213,6 @@
+ 		{
+-			check_default_partition_contents(parent, defaultRel, bound);
++			/* The synthetic relation contains no physical rows to validate. */
++#ifndef PGWHATIF_STANDALONE
++			check_default_partition_contents(parent, defaultRel, bound);
++#endif
+ 			/* Keep the lock until commit. */
+@@ -1225,3 +1228,6 @@
+ 	/* Store inheritance information for new rel. */
+-	StoreCatalogInheritance(relationId, inheritOids, stmt->partbound != NULL);
++	/* The in-memory StorePartitionBound publishes the inheritance row. */
++#ifndef PGWHATIF_STANDALONE
++	StoreCatalogInheritance(relationId, inheritOids, stmt->partbound != NULL);
++#endif
+ 
+--- a/src/backend/access/index/indexam.c
++++ b/src/backend/access/index/indexam.c
+@@ -185,4 +185,6 @@
+ 
+-	if (lockmode != NoLock)
+-		UnlockRelationId(&relid, lockmode);
++#ifndef PGWHATIF_STANDALONE
++	if (lockmode != NoLock)
++		UnlockRelationId(&relid, lockmode);
++#endif
+ }
+--- a/src/backend/access/transam/xact.c
++++ b/src/backend/access/transam/xact.c
+@@ -1101,3 +1101,6 @@
+ CommandCounterIncrement(void)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return; /* Catalog writes are immediately visible inside the request. */
++#endif
+ 	/*
+--- a/src/backend/catalog/heap.c
++++ b/src/backend/catalog/heap.c
+@@ -3790,3 +3790,11 @@
++
++#ifdef PGWHATIF_STANDALONE
++Node *
++pgwhatif_cook_check(ParseState *pstate, Node *expr, char *relname)
++{
++	return cookConstraint(pstate, expr, relname);
++}
++#endif
+ /*
+  * Take a raw CHECK constraint expression and convert it to a cooked format
+  * ready for storage.
+--- a/src/backend/catalog/heap.c
++++ b/src/backend/catalog/heap.c
+@@ -3217,4 +3217,7 @@ MergeWithExistingConstraint
+ 
++#ifndef PGWHATIF_STANDALONE
++		/* The overlay scan already returns the private, writable row. */
+ 		tup = heap_copytuple(tup);
++#endif
+ 		con = (Form_pg_constraint) GETSTRUCT(tup);
+ 
+@@ -3260,4 +3263,6 @@ MergeWithExistingConstraint
+ 
++#ifndef PGWHATIF_STANDALONE
+ 		CatalogTupleUpdate(conDesc, &tup->t_self, tup);
++#endif
+ 	}
+ 

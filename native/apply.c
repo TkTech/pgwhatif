@@ -1,18 +1,34 @@
 /* Edit snapshot documents with the selected major's parser. Keep captured metadata
  * verbatim. Catalog loading and index validation use the same routines as plan(). */
 #include "postgres.h"
+#include "optimizer/optimizer.h"
 #include <limits.h>
 #include "catalog/namespace.h"
+#include "catalog/dependency.h"
+#include "catalog/pg_depend.h"
 #include "catalog/pg_namespace_d.h"
-#include "common/keywords.h"
+#include "parser/parse_node.h"
 #include "commands/defrem.h"
+#include "commands/sequence.h"
 #include "miscadmin.h"
 #include "parser/parser.h"
-#include "parser/parse_type.h"
-#include "parser/scanner.h"
+#include "parser/parse_utilcmd.h"
+#include "commands/tablecmds.h"
+#include "tcop/utility.h"
+#include "catalog/heap.h"
+#include "catalog/pg_am_d.h"
+#include "utils/array.h"
+
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
 #include "utils/json.h"
+#include "utils/ruleutils.h"
+#include "utils/fmgrprotos.h"
+#include "utils/syscache.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_constraint.h"
+#include "catalog/pg_authid_d.h"
+#include "catalog/pg_index.h"
 #include "nodes/nodeFuncs.h"
 #include "utils/lsyscache.h"
 #include "catalog_memory.h"
@@ -167,177 +183,6 @@ static JsonbContainer *materialize(JsonbContainer *snap)
     return replace_field(snap, "relations", array(relations));
 }
 
-/* A child uses the parent's keys, INCLUDE, predicate and options. The scanner
- * finds the key list even with quoted identifiers or comments containing '('. */
-void pgwhatif_record_index(IndexStmt *stmt, const char *sql, const char *parent_schema,
-                           const char *parent_index)
-{
-    EditTable *entry = table(stmt->relation->schemaname, stmt->relation->relname, false);
-    char *lineage = "";
-    if (parent_index) {
-        core_yy_extra_type extra;
-        core_yyscan_t scanner = scanner_init(sql, &extra, &ScanKeywords, ScanKeywordTokens);
-        core_YYSTYPE value;
-        int location, token;
-        while ((token = core_yylex(&value, &location, scanner)) && token != '(')
-            ;
-        scanner_finish(scanner);
-        if (!token)
-            elog(ERROR, "missing index keys");
-        sql = psprintf(
-            "CREATE %sINDEX %s ON %s USING %s %s", stmt->unique ? "UNIQUE " : "",
-            quote_identifier(stmt->idxname),
-            quote_qualified_identifier(stmt->relation->schemaname, stmt->relation->relname),
-            quote_identifier(stmt->accessMethod), sql + location);
-        lineage = psprintf(",\"parent_index\":%s,\"parent_schema\":%s", quoted(parent_index),
-                           quoted(parent_schema));
-    }
-    entry->changed = true;
-    entry->indexes =
-        lappend(entry->indexes,
-                document(json(psprintf("{\"name\":%s,\"definition\":%s,\"constraint\":false%s}",
-                                       quoted(stmt->idxname), quoted(sql), lineage))));
-}
-
-static bool key_member(List *keys, const char *name)
-{
-    ListCell *lc;
-    foreach (lc, keys)
-        if (!strcmp(strVal(lfirst(lc)), name))
-            return true;
-    return false;
-}
-
-/* Retain source text for portable JSON. The parser supplies the constraint's
- * start and the expression tree. Check the slice against that same tree. */
-static char *constraint_expression(Constraint *c, const char *sql, int limit)
-{
-    core_yy_extra_type extra;
-    core_yyscan_t scanner =
-        scanner_init(sql + c->location, &extra, &ScanKeywords, ScanKeywordTokens);
-    core_YYSTYPE value;
-    int loc, token, depth = 0, start = 0;
-    bool enclosed = c->contype != CONSTR_DEFAULT;
-    core_yylex(&value, &loc, scanner);
-    if (c->conname) { /* CONSTRAINT name precedes the constraint keyword. */
-        core_yylex(&value, &loc, scanner);
-        core_yylex(&value, &loc, scanner);
-    }
-    if (enclosed) {
-        while ((token = core_yylex(&value, &loc, scanner)) && token != '(')
-            ;
-        if (!token)
-            elog(ERROR, "missing constraint expression");
-        start = loc + 1;
-    } else
-        start = loc + strlen(extra.scanbuf + loc);
-    while ((token = core_yylex(&value, &loc, scanner))) {
-        if (c->location + loc >= limit || (!depth && (token == ')' || token == ',')))
-            break;
-        if (token == '(' || token == '[')
-            depth++;
-        if (token == ')' || token == ']')
-            depth--;
-    }
-    scanner_finish(scanner);
-    char *result = pnstrdup(sql + c->location + start, loc - start);
-    if (!equal(c->raw_expr, pgwhatif_raw_expression(result)))
-        elog(ERROR, "cannot preserve constraint expression");
-    return result;
-}
-
-static JsonbContainer *set_string(JsonbContainer *obj, const char *key, const char *value)
-{
-    JsonbValue text = {.type = jbvString,
-                       .val.string = {.len = strlen(value), .val = (char *)value}};
-    return replace_field(obj, key, &text);
-}
-
-static List *check_constraint(List *checks, Constraint *c, const char *sql)
-{
-#if PG_VERSION_NUM >= 180000
-    if (!c->is_enforced)
-        elog(ERROR, "unsupported unenforced CHECK constraint");
-#endif
-    return lappend(
-        checks, document(json(psprintf(
-                    "{\"name\":%s,\"expression\":%s,\"validated\":%s,\"no_inherit\":%s}",
-                    quoted(c->conname ? c->conname : "check"),
-                    quoted(constraint_expression(c, sql, INT_MAX)),
-                    c->initially_valid ? "true" : "false", c->is_no_inherit ? "true" : "false"))));
-}
-
-static void column_constraint(Constraint *c, const char *column, const char *name, List **not_null,
-                              List **indexes)
-{
-    List *keys = column ? list_make1(makeString(pstrdup(column))) : c->keys;
-    ListCell *lc;
-    bool primary = c->contype == CONSTR_PRIMARY;
-    if (c->contype == CONSTR_NULL)
-        return;
-    if (c->contype == CONSTR_NOTNULL || primary)
-        *not_null = list_concat(*not_null, list_copy(keys));
-    if (c->contype == CONSTR_NOTNULL)
-        return;
-    if (!primary && c->contype != CONSTR_UNIQUE)
-        elog(ERROR, "unsupported deferrable or other CREATE TABLE constraint");
-    if (c->including || c->options || c->indexspace || c->deferrable
-#if PG_VERSION_NUM >= 150000
-        || c->nulls_not_distinct
-#endif
-#if PG_VERSION_NUM >= 180000
-        || c->without_overlaps
-#endif
-    )
-        elog(ERROR, "unsupported unique constraint options");
-    StringInfoData cols, suffix;
-    initStringInfo(&cols);
-    initStringInfo(&suffix);
-    List *seen = NIL;
-    foreach (lc, keys) {
-        if (list_member(seen, lfirst(lc)))
-            elog(ERROR, "column %s appears twice in a key constraint", strVal(lfirst(lc)));
-        seen = lappend(seen, lfirst(lc));
-        if (cols.len)
-            appendStringInfoChar(&cols, ',');
-        appendStringInfoString(&cols, quoted(strVal(lfirst(lc))));
-        appendStringInfoString(&suffix, strVal(lfirst(lc)));
-        if (lnext(keys, lc))
-            appendStringInfoChar(&suffix, '_');
-    }
-    const char *idx =
-        c->conname ? c->conname
-                   : makeObjectName(name, primary ? NULL : suffix.data, primary ? "pkey" : "key");
-    *indexes = lappend(
-        *indexes,
-        document(json(psprintf(
-            "{\"name\":%s,\"unique\":true,\"constraint\":true,\"primary\":%s,\"columns\":[%s]}",
-            quoted(idx), primary ? "true" : "false", cols.data))));
-}
-
-void pgwhatif_attach_index(Relation child, Relation index, Relation parent)
-{
-    EditTable *entry = table(get_namespace_name(child->rd_rel->relnamespace),
-                             RelationGetRelationName(child), false);
-    ListCell *lc;
-    foreach (lc, entry->indexes) {
-        JsonbContainer *spec = pgwhatif_object(lfirst(lc));
-        char *name = pgwhatif_string_field(spec, "name", "");
-        if (!*name)
-            name =
-                pgwhatif_index_statement(pgwhatif_string_field(spec, "definition", NULL))->idxname;
-        if (!strcmp(name, RelationGetRelationName(index))) {
-            spec =
-                set_string(spec, "parent_schema", get_namespace_name(parent->rd_rel->relnamespace));
-            spec = set_string(spec, "parent_index", RelationGetRelationName(parent));
-            lfirst(lc) = document(spec);
-            entry->changed = true;
-            return;
-        }
-    }
-    elog(ERROR, "cannot identify matching child index");
-}
-
 static JsonbValue *string_list(List *names)
 {
     List *values = NIL;
@@ -353,21 +198,102 @@ static JsonbValue *string_list(List *names)
     return array(values);
 }
 
-static JsonbValue *foreign_key(Constraint *c, const char *column)
+/* Serialize unnamed and inherited indexes from their resolved catalog entries. */
+void pgwhatif_record_index(const IndexStmt *stmt, Oid oid, const char *sql,
+                           const char *parent_schema, const char *parent_index)
+{
+    Relation index = pgwhatif_model_open(oid, false);
+    Relation heap = pgwhatif_model_open(index->rd_index->indrelid, false);
+    EditTable *entry =
+        table(get_namespace_name(RelationGetNamespace(heap)), RelationGetRelationName(heap), false);
+    char *lineage = "";
+    if (!sql) {
+        if (stmt->isconstraint) {
+            Oid constraint = get_relation_idx_constraint_oid(index->rd_index->indrelid, oid);
+            sql = pg_get_constraintdef_command(constraint);
+        } else
+            sql = pg_get_indexdef_string(oid);
+    }
+    if (parent_index) {
+        lineage = psprintf(",\"parent_index\":%s,\"parent_schema\":%s", quoted(parent_index),
+                           quoted(parent_schema));
+    }
+    entry->changed = true;
+    JsonbContainer *spec = json(psprintf(
+        "{\"name\":%s,\"definition\":%s,\"constraint\":%s%s%s%s%s}",
+        quoted(RelationGetRelationName(index)), quoted(sql), stmt->isconstraint ? "true" : "false",
+        index->rd_index->indisprimary ? ",\"primary\":true" : "",
+        index->rd_index->indimmediate ? "" : ",\"immediate\":false",
+        index->rd_index->indisvalid ? "" : ",\"valid\":false", lineage));
+    if (stmt->isconstraint && stmt->unique) {
+        List *keys = NIL;
+        for (int k = 0; k < index->rd_index->indnkeyatts; k++) {
+            char *key =
+                get_attname(index->rd_index->indrelid, index->rd_index->indkey.values[k], false);
+            keys = lappend(keys, makeString(key));
+        }
+        spec = replace_field(spec, "columns", string_list(keys));
+    }
+    entry->indexes = lappend(entry->indexes, document(spec));
+}
+
+static JsonbContainer *set_string(JsonbContainer *obj, const char *key, const char *value)
+{
+    JsonbValue text = {.type = jbvString,
+                       .val.string = {.len = strlen(value), .val = (char *)value}};
+    return replace_field(obj, key, &text);
+}
+
+static const char *index_name(JsonbContainer *spec)
+{
+    const char *name = pgwhatif_string_field(spec, "name", "");
+    if (!*name)
+        name = pgwhatif_index_statement(pgwhatif_string_field(spec, "definition", NULL))->idxname;
+    if (!name)
+        elog(ERROR, "captured index has no name");
+    return name;
+}
+
+void pgwhatif_attach_index(Relation child, Relation index, Relation parent)
+{
+    EditTable *entry = table(get_namespace_name(child->rd_rel->relnamespace),
+                             RelationGetRelationName(child), false);
+    ListCell *lc;
+    foreach (lc, entry->indexes) {
+        JsonbContainer *spec = pgwhatif_object(lfirst(lc));
+        if (!strcmp(index_name(spec), RelationGetRelationName(index))) {
+            spec =
+                set_string(spec, "parent_schema", get_namespace_name(parent->rd_rel->relnamespace));
+            spec = set_string(spec, "parent_index", RelationGetRelationName(parent));
+            lfirst(lc) = document(spec);
+            entry->changed = true;
+            return;
+        }
+    }
+    elog(ERROR, "cannot identify matching child index");
+}
+
+static JsonbValue *foreign_key(Relation rel, Constraint *c)
 {
     RangeVar *ref = c->pktable;
-    if (ref->catalogname || !c->pk_attrs || c->deferrable)
-        elog(ERROR, "foreign key requires explicit referenced columns and immediate enforcement");
+    if (ref->catalogname)
+        elog(ERROR, "cross-database references are unsupported");
 #if PG_VERSION_NUM >= 180000
-    if (c->fk_with_period || !c->is_enforced)
+    if (c->fk_with_period || c->pk_with_period || !c->is_enforced)
         elog(ERROR, "unsupported temporal or unenforced foreign key");
 #endif
-    JsonbContainer *obj = json(psprintf("{\"ref_schema\":%s,\"ref_relation\":%s}",
-                                        quoted(edit_schema(ref)), quoted(ref->relname)));
-    obj =
-        replace_field(obj, "columns",
-                      string_list(column ? list_make1(makeString(pstrdup(column))) : c->fk_attrs));
+    if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+        elog(ERROR, "foreign keys on partitioned tables require inherited foreign key metadata");
+    Oid index = pgwhatif_define_fk(rel, c, true);
+    pgwhatif_reference_index(index);
+    JsonbContainer *obj =
+        json(psprintf("{\"ref_schema\":%s,\"ref_relation\":%s}",
+                      quoted(get_namespace_name(get_rel_namespace(index))), quoted(ref->relname)));
+    obj = set_string(obj, "name", c->conname);
+    obj = set_string(obj, "ref_index", get_rel_name(index));
+    obj = replace_field(obj, "columns", string_list(c->fk_attrs));
     obj = replace_field(obj, "ref_columns", string_list(c->pk_attrs));
+    pgwhatif_reserve_constraint(rel, c->conname);
     return document(obj);
 }
 
@@ -377,8 +303,10 @@ static JsonbValue *partition_key(PartitionSpec *part)
     ListCell *lc;
     foreach (lc, part->partParams) {
         PartitionElem *key = lfirst_node(PartitionElem, lc);
-        if (!key->name || key->expr || key->collation || key->opclass)
-            elog(ERROR, "unsupported partition key expression, collation or operator class");
+        if (!key->name || key->expr || key->collation || key->opclass) {
+            names = NIL;
+            break;
+        }
         names = lappend(names, makeString(key->name));
     }
 #if PG_VERSION_NUM >= 160000
@@ -392,11 +320,106 @@ static JsonbValue *partition_key(PartitionSpec *part)
                                   string_list(names)));
 }
 
-static JsonbContainer *create_table(CreateStmt *stmt, const char *sql)
+static JsonbContainer *defined_table;
+static List *defined_columns;
+static List *defined_checks;
+static Relation defined_relation;
+static List *parent_columns;
+static CreateStmt *table_statement;
+
+void pgwhatif_table_constraints(List *constraints)
+{
+    if (!defined_relation || !constraints)
+        return;
+    List *context =
+        deparse_context_for(RelationGetRelationName(defined_relation), defined_relation->rd_id);
+    ListCell *lc;
+    foreach (lc, constraints) {
+        CookedConstraint *c = lfirst(lc);
+        char *sql = deparse_expression(c->expr, context, false, false);
+        if (c->contype == CONSTR_DEFAULT) {
+            pgwhatif_store_default(defined_relation, c->attnum, c->expr);
+            ListCell *cell = list_nth_cell(defined_columns, c->attnum - 1);
+            Form_pg_attribute attr = TupleDescAttr(defined_relation->rd_att, c->attnum - 1);
+            lfirst(cell) =
+                document(set_string(pgwhatif_object(lfirst(cell)),
+                                    attr->attgenerated ? "generation_expr" : "default_expr", sql));
+        } else if (c->contype == CONSTR_CHECK) {
+            pgwhatif_store_check(defined_relation, c->name, c->expr, c->is_no_inherit);
+            JsonbContainer *check = json(
+                psprintf("{\"expression\":%s,\"name\":%s,\"validated\":true,\"no_inherit\":%s}",
+                         quoted(sql), quoted(c->name), c->is_no_inherit ? "true" : "false"));
+            defined_checks = lappend(defined_checks, document(check));
+        } else
+            elog(ERROR, "unexpected cooked table constraint");
+    }
+}
+
+Oid pgwhatif_table_definition(TupleDesc attrs, Oid access_method, Datum options, List *inherited)
+{
+    if (OidIsValid(access_method) && access_method != HEAP_TABLE_AM_OID)
+        elog(ERROR, "only the heap table access method is available in the snapshot");
+    for (int i = 0; i < attrs->natts; i++) {
+        Form_pg_attribute attr = TupleDescAttr(attrs, i);
+        JsonbContainer *col = json(
+            psprintf("{\"name\":%s,\"type\":%s,\"nullable\":%s}", quoted(NameStr(attr->attname)),
+                     quoted(format_type_with_typemod(attr->atttypid, attr->atttypmod)),
+                     attr->attnotnull ? "false" : "true"));
+        ColumnDef *column = list_nth_node(ColumnDef, table_statement->tableElts, i);
+        if (column->identitySequence) {
+            if (column->identitySequence->schemaname &&
+                strcmp(column->identitySequence->schemaname, table_statement->relation->schemaname))
+                elog(ERROR, "owned sequence must be in the same schema as its table");
+            col = set_string(col, "owned_sequence", column->identitySequence->relname);
+        }
+        if (attr->attidentity)
+            col = set_string(col, "identity", attr->attidentity == 'a' ? "always" : "by default");
+        if (attr->attgenerated)
+            col = set_string(col, "generated", attr->attgenerated == 's' ? "stored" : "virtual");
+        if (attr->attcollation != get_typcollation(attr->atttypid))
+            col = set_string(col, "collation", get_collation_name(attr->attcollation));
+        if (parent_columns &&
+            !list_nth_node(ColumnDef, table_statement->tableElts, i)->raw_default) {
+            JsonbContainer *parent = pgwhatif_object(list_nth(parent_columns, i));
+            JsonbValue *value = pgwhatif_field(parent, "default_expr");
+            if (value)
+                col = replace_field(col, "default_expr", value);
+        }
+        defined_columns = lappend(defined_columns, document(col));
+    }
+    if (options) {
+        Datum *values;
+        int count;
+        List *names = NIL;
+        deconstruct_array(DatumGetArrayTypeP(options), TEXTOID, -1, false, TYPALIGN_INT, &values,
+                          NULL, &count);
+        for (int i = 0; i < count; i++)
+            names = lappend(names, makeString(TextDatumGetCString(values[i])));
+        defined_table = replace_field(defined_table, "reloptions", string_list(names));
+    }
+    add_table(document(defined_table));
+    defined_relation = pgwhatif_create_table(
+        replace_field(defined_table, "columns", array(defined_columns)), true);
+    pgwhatif_table_constraints(inherited);
+    if (parent_columns) {
+        int i = 0;
+        ListCell *lc;
+        foreach (lc, defined_columns) {
+            i++;
+            JsonbValue *value = pgwhatif_field(pgwhatif_object(lfirst(lc)), "default_expr");
+            if (value &&
+                !list_nth_node(ColumnDef, table_statement->tableElts, i - 1)->cooked_default)
+                pgwhatif_remember_default(defined_relation, i, pgwhatif_string_value(value));
+        }
+    }
+    return defined_relation->rd_id;
+}
+
+static JsonbContainer *create_table(CreateStmt *stmt, const char *sql, List **after,
+                                    List **foreign_keys)
 {
     RangeVar *r = stmt->relation;
     const char *schema = edit_schema(r);
-    List *not_null = NIL, *indexes = NIL, *cols = NIL, *names = NIL, *checks = NIL, *fks = NIL;
     ListCell *lc;
     if (stmt->if_not_exists)
         elog(ERROR, "unsupported CREATE TABLE IF NOT EXISTS");
@@ -405,198 +428,341 @@ static JsonbContainer *create_table(CreateStmt *stmt, const char *sql)
     if (stmt->inhRelations && !stmt->partbound)
         elog(ERROR, "CREATE TABLE partition or inheritance clauses require a structured partition "
                     "snapshot");
-    if (stmt->options || stmt->accessMethod || stmt->tablespacename || stmt->ofTypename ||
-        stmt->oncommit != ONCOMMIT_NOOP)
+    if (stmt->tablespacename || stmt->ofTypename || stmt->oncommit != ONCOMMIT_NOOP)
         elog(ERROR, "unsupported CREATE TABLE options, tablespace or typed table");
-    foreach (lc, stmt->tableElts) {
-        Node *elem = lfirst(lc);
-        if (IsA(elem, Constraint)) {
-            Constraint *c = (Constraint *)elem;
-            if (c->contype == CONSTR_CHECK)
-                checks = check_constraint(checks, c, sql);
-            else if (c->contype == CONSTR_FOREIGN)
-                fks = lappend(fks, foreign_key(c, NULL));
-            else
-                column_constraint(c, NULL, r->relname, &not_null, &indexes);
-        } else if (IsA(elem, ColumnDef)) {
-            ColumnDef *col = (ColumnDef *)elem;
-            ListCell *con;
-            if (key_member(names, col->colname))
-                elog(ERROR, "duplicate column %s", col->colname);
-            names = lappend(names, makeString(col->colname));
-            foreach (con, col->constraints) {
-                Constraint *c = lfirst_node(Constraint, con);
-                if (c->contype == CONSTR_IDENTITY) {
-                    if (c->options)
-                        elog(ERROR, "unsupported identity sequence options");
-                    not_null = lappend(not_null, makeString(col->colname));
-                } else if (c->contype == CONSTR_CHECK)
-                    checks = check_constraint(checks, c, sql);
-                else if (c->contype == CONSTR_FOREIGN)
-                    fks = lappend(fks, foreign_key(c, col->colname));
-                else if (c->contype != CONSTR_DEFAULT && c->contype != CONSTR_GENERATED)
-                    column_constraint(c, col->colname, r->relname, &not_null, &indexes);
-            }
-        } else
-            elog(ERROR, "expected a column definition (LIKE is unsupported)");
+    foreach (lc, stmt->options) {
+        DefElem *option = lfirst_node(DefElem, lc);
+        if (option->defnamespace)
+            elog(ERROR, "storage options for auxiliary relations are unsupported");
     }
-    foreach (lc, not_null)
-        if (!key_member(names, strVal(lfirst(lc))))
-            elog(ERROR, "unknown constraint column %s", strVal(lfirst(lc)));
+    List *like_clauses = NIL;
     foreach (lc, stmt->tableElts) {
-        ColumnDef *col;
-        Oid type;
-        int32 mod;
-        if (!IsA(lfirst(lc), ColumnDef))
+        if (!IsA(lfirst(lc), TableLikeClause))
             continue;
-        col = lfirst_node(ColumnDef, lc);
-        if (col->compression || col->storage)
-            elog(ERROR, "unsupported column collation, compression or storage");
-        typenameTypeIdAndMod(NULL, col->typeName, &type, &mod);
-        JsonbContainer *column =
-            json(psprintf("{\"name\":%s,\"type\":%s,\"nullable\":%s}", quoted(col->colname),
-                          quoted(format_type_with_typemod(type, mod)),
-                          key_member(not_null, col->colname) ? "false" : "true"));
-        if (col->collClause) {
-            if (list_length(col->collClause->collname) != 1)
-                elog(ERROR, "unsupported schema-qualified column collation");
-            column = set_string(column, "collation", strVal(linitial(col->collClause->collname)));
+        TableLikeClause *like = lfirst_node(TableLikeClause, lc);
+        /* The portable schema does not capture physical column storage,
+         * sequence parameters, comments or statistics definitions without data. */
+        if (like->options & (CREATE_TABLE_LIKE_STORAGE | CREATE_TABLE_LIKE_COMPRESSION |
+                             CREATE_TABLE_LIKE_COMMENTS | CREATE_TABLE_LIKE_STATISTICS))
+            elog(ERROR, "LIKE requested properties outside the captured schema");
+        EditTable *source = table(edit_schema(like->relation), like->relation->relname, false);
+        Relation rel = pgwhatif_snapshot_lookup(source->original, "schema", "name");
+        if (like->options & CREATE_TABLE_LIKE_IDENTITY) {
+            for (int i = 0; i < rel->rd_att->natts; i++)
+                if (TupleDescAttr(rel->rd_att, i)->attidentity)
+                    elog(ERROR,
+                         "LIKE INCLUDING IDENTITY requires sequence options outside the snapshot");
         }
+        if (like->options & CREATE_TABLE_LIKE_CONSTRAINTS)
+            pgwhatif_prepare_checks(rel);
+        if (like->options & CREATE_TABLE_LIKE_DEFAULTS)
+            for (int i = 1; i <= rel->rd_att->natts; i++)
+                pgwhatif_prepare_default(rel, i);
+    }
+
+    r->schemaname = pstrdup(schema);
+    pgwhatif_table_namespace(schema);
+    /* PostgreSQL expands inline constraints and merges redundant keys. Consume
+     * every generated utility command before publishing the edited snapshot. */
+    Oid caller;
+    int context;
+    GetUserIdAndSecContext(&caller, &context);
+    SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, context);
+    List *commands = transformCreateStmt(stmt, sql);
+    foreach (lc, commands) {
+        Node *command = lfirst(lc);
+        if (command == (Node *)stmt)
+            continue;
+        if (IsA(command, IndexStmt))
+            *after = lappend(*after, command);
+        else if (IsA(command, TableLikeClause))
+            like_clauses = lappend(like_clauses, command);
+        else if (IsA(command, AlterTableStmt)) {
+            ListCell *sub;
+            AlterTableStmt *alter = castNode(AlterTableStmt, command);
+            if (linitial_node(AlterTableCmd, alter->cmds)->subtype == AT_SetNotNull) {
+                /* Older majors emit a separate ALTER before the primary index
+                 * when its key is inherited from a partition parent. */
+                foreach (sub, alter->cmds)
+                    if (lfirst_node(AlterTableCmd, sub)->subtype != AT_SetNotNull)
+                        elog(ERROR, "unsupported generated ALTER TABLE command");
+                *after = lappend(*after, alter);
+                continue;
+            }
+            foreach (sub, alter->cmds) {
+                AlterTableCmd *cmd = lfirst_node(AlterTableCmd, sub);
+                if (cmd->subtype != AT_AddConstraint || !IsA(cmd->def, Constraint) ||
+                    ((Constraint *)cmd->def)->contype != CONSTR_FOREIGN)
+                    elog(ERROR, "unsupported generated ALTER TABLE command");
+                *foreign_keys = lappend(*foreign_keys, cmd->def);
+            }
+        } else if (IsA(command, CreateSeqStmt)) {
+            ParseState *state = make_parsestate(NULL);
+            state->p_sourcetext = sql;
+            DefineSequence(state, castNode(CreateSeqStmt, command));
+            free_parsestate(state);
+        } else if (!IsA(command, AlterSeqStmt))
+            elog(ERROR, "snapshot cannot represent this generated CREATE TABLE command");
+    }
+
+    foreach (lc, stmt->tableElts) {
+        ColumnDef *col = lfirst_node(ColumnDef, lc);
+        if (col->compression || col->storage
+#if PG_VERSION_NUM >= 160000
+            || col->storage_name
+#endif
+        )
+            elog(ERROR, "unsupported column compression or storage");
         ListCell *cell;
-        bool has_default = false;
         foreach (cell, col->constraints) {
             Constraint *c = lfirst_node(Constraint, cell);
-            if (c->contype == CONSTR_NULL && key_member(not_null, col->colname))
-                elog(ERROR, "conflicting NULL and NOT NULL clauses on %s", col->colname);
-            if (c->contype != CONSTR_DEFAULT && c->contype != CONSTR_IDENTITY &&
-                c->contype != CONSTR_GENERATED)
-                continue;
-            if (has_default)
-                elog(ERROR, "multiple defaults or generation clauses on %s", col->colname);
-            has_default = true;
-            if (c->contype == CONSTR_IDENTITY) {
-                if (type != INT2OID && type != INT4OID && type != INT8OID)
-                    elog(ERROR, "identity column requires a smallint, integer, or bigint type");
-                column = set_string(column, "identity",
-                                    c->generated_when == 'a' ? "always" : "by default");
-            } else {
-                ListCell *next = lnext(col->constraints, cell);
-                int limit = next ? lfirst_node(Constraint, next)->location : INT_MAX;
-                if (col->collClause && col->collClause->location > c->location)
-                    limit = Min(limit, col->collClause->location);
-                char *expr = constraint_expression(c, sql, limit);
-                if (c->contype == CONSTR_GENERATED) {
-                    const char *kind = "stored";
-#if PG_VERSION_NUM >= 180000
-                    if (c->generated_kind == 'v')
-                        kind = "virtual";
-#endif
-                    column = set_string(column, "generated", kind);
-                    column = set_string(column, "generation_expr", expr);
-                } else
-                    column = set_string(column, "default_expr", expr);
-            }
+            if (c->contype == CONSTR_IDENTITY && c->options)
+                elog(ERROR, "unsupported identity sequence options");
         }
-        cols = lappend(cols, document(column));
+    }
+    foreach (lc, stmt->constraints) {
+        Constraint *c = lfirst_node(Constraint, lc);
+        if (!c->initially_valid)
+            elog(ERROR, "CREATE TABLE requires a validated CHECK constraint");
+#if PG_VERSION_NUM >= 180000
+        if (!c->is_enforced)
+            elog(ERROR, "unsupported unenforced CHECK constraint");
+#endif
     }
     JsonbContainer *obj = json(
         psprintf("{\"schema\":%s,\"name\":%s,\"rows\":1000}", quoted(schema), quoted(r->relname)));
+    if (stmt->accessMethod)
+        obj = set_string(obj, "access_method", stmt->accessMethod);
     if (stmt->partspec) {
-        if (indexes)
-            elog(ERROR, "create partitioned unique indexes after defining the table");
         obj = replace_field(obj, "partition_by", partition_key(stmt->partspec));
     }
+    parent_columns = NIL;
     if (stmt->partbound) {
         if (list_length(stmt->inhRelations) != 1)
             elog(ERROR, "a partition requires one parent table");
         RangeVar *parent = linitial_node(RangeVar, stmt->inhRelations);
         const char *ns = edit_schema(parent);
         EditTable *entry = table(ns, parent->relname, false);
-        if (parent->catalogname || stmt->tableElts || entry->indexes ||
-            pgwhatif_items(entry->original, "foreign_keys") ||
-            pgwhatif_items(entry->original, "checks") ||
-            pgwhatif_flag(entry->original, "checks_incomplete", false) || stmt->partspec)
-            elog(ERROR, "partition attachment with inherited constraints, indexes or overrides "
-                        "requires a captured snapshot");
-        const char *bounds = sql + stmt->partbound->location;
-        if (!stmt->partbound->is_default)
-            bounds = psprintf("FOR VALUES %s", bounds);
-        obj = replace_field(
-            obj, "partition_parent",
-            document(json(psprintf("{\"schema\":%s,\"name\":%s,\"bounds\":%s}", quoted(ns),
-                                   quoted(parent->relname), quoted(bounds)))));
-        foreach (lc, pgwhatif_items(entry->original, "columns")) {
-            JsonbContainer *col = pgwhatif_object(lfirst(lc));
-            /* Inherit schema, never the parent's measured statistics. */
-            JsonbContainer *copy = json("{}");
-            const char *fields[] = {"name",     "type",      "nullable",        "default_expr",
-                                    "identity", "generated", "generation_expr", "collation"};
-            for (size_t i = 0; i < lengthof(fields); i++) {
-                JsonbValue *v = pgwhatif_field(col, fields[i]);
-                if (v)
-                    copy = replace_field(copy, fields[i], v);
+        if (pgwhatif_items(entry->original, "foreign_keys") ||
+            pgwhatif_flag(entry->original, "checks_incomplete", false))
+            elog(ERROR, "partition attachment requires complete inherited constraint metadata");
+        Relation parent_rel = pgwhatif_snapshot_lookup(entry->original, "schema", "name");
+        pgwhatif_prepare_checks(parent_rel);
+        parent_columns = pgwhatif_items(entry->original, "columns");
+    }
+    table_statement = stmt;
+    defined_table = obj;
+    defined_checks = defined_columns = NIL;
+    ObjectAddress address = DefineRelation(stmt, RELKIND_RELATION, InvalidOid, NULL, sql);
+    if (!OidIsValid(address.objectId))
+        elog(ERROR, "PostgreSQL did not create a relation");
+    JsonbValue *key = pgwhatif_field(defined_table, "partition_by");
+    if (key && !pgwhatif_items(pgwhatif_object(key), "columns")) {
+        Datum ddl = DirectFunctionCall1(pg_get_partkeydef, ObjectIdGetDatum(address.objectId));
+        defined_table = replace_field(
+            defined_table, "partition_by",
+            document(set_string(pgwhatif_object(key), "definition", TextDatumGetCString(ddl))));
+    }
+    if (stmt->partbound) {
+        HeapTuple relation = SearchSysCache1(RELOID, ObjectIdGetDatum(address.objectId));
+        bool isnull;
+        Datum bound = SysCacheGetAttr(RELOID, relation, Anum_pg_class_relpartbound, &isnull);
+        if (isnull)
+            elog(ERROR, "missing partition bound");
+        const char *bound_sql =
+            deparse_expression(stringToNode(TextDatumGetCString(bound)), NIL, false, false);
+        RangeVar *parent = linitial_node(RangeVar, stmt->inhRelations);
+        defined_table =
+            replace_field(defined_table, "partition_parent",
+                          document(json(psprintf("{\"schema\":%s,\"name\":%s,\"bounds\":%s}",
+                                                 quoted(edit_schema(parent)),
+                                                 quoted(parent->relname), quoted(bound_sql)))));
+        ReleaseSysCache(relation);
+    }
+#if PG_VERSION_NUM >= 180000
+    foreach (lc, RelationGetNotNullConstraints(address.objectId, true, true)) {
+        CookedConstraint *nn = lfirst(lc);
+        ListCell *cell = list_nth_cell(defined_columns, nn->attnum - 1);
+        JsonbContainer *col = set_string(pgwhatif_object(lfirst(cell)), "not_null_name", nn->name);
+        JsonbValue no = {.type = jbvBool, .val.boolean = false};
+        col = replace_field(col, "nullable", &no);
+        if (nn->is_no_inherit) {
+            JsonbValue yes = {.type = jbvBool, .val.boolean = true};
+            col = replace_field(col, "not_null_no_inherit", &yes);
+        }
+        lfirst(cell) = document(col);
+    }
+#endif
+    foreach (lc, like_clauses) {
+        ListCell *child;
+        foreach (child, expandTableLikeClause(r, lfirst_node(TableLikeClause, lc))) {
+            Node *command = lfirst(child);
+            if (IsA(command, IndexStmt)) {
+                *after = lappend(*after, command);
+                continue;
             }
-            cols = lappend(cols, document(copy));
+            if (!IsA(command, AlterTableStmt))
+                elog(ERROR, "unsupported generated LIKE command");
+            ListCell *cell;
+            foreach (cell, ((AlterTableStmt *)command)->cmds) {
+                AlterTableCmd *cmd = lfirst_node(AlterTableCmd, cell);
+                if (cmd->subtype == AT_CookedColumnDefault) {
+                    CookedConstraint cooked = {
+                        .contype = CONSTR_DEFAULT, .attnum = cmd->num, .expr = cmd->def};
+                    pgwhatif_table_constraints(list_make1(&cooked));
+                } else if (cmd->subtype == AT_AddConstraint) {
+                    AddRelationNewConstraints(defined_relation, NIL, list_make1(cmd->def), true,
+                                              true, true, sql);
+                } else
+                    elog(ERROR, "unsupported generated LIKE alteration");
+            }
         }
     }
-    if (fks)
-        obj = replace_field(obj, "foreign_keys", array(fks));
-    if (checks)
-        obj = replace_field(obj, "checks", array(checks));
-    return replace_field(replace_field(obj, "columns", array(cols)), "indexes", array(indexes));
+    SetUserIdAndSecContext(caller, context);
+    if (defined_checks)
+        defined_table = replace_field(defined_table, "checks", array(defined_checks));
+    return replace_field(defined_table, "columns", array(defined_columns));
 }
 
-static void drop_index(const char *schema, const char *name, bool dependent, bool missing_ok)
+static bool altering_index;
+
+bool pgwhatif_altering_index(void)
 {
-    ListCell *lc, *ic;
-    bool found = false;
-    check_stack_depth();
-    foreach (lc, ordered) {
-        EditTable *entry = lfirst(lc);
-        if (strcmp(NameStr(entry->key.schema), schema))
+    return altering_index;
+}
+
+void pgwhatif_set_not_null(Relation rel, AttrNumber attnum)
+{
+    Form_pg_attribute attr = TupleDescAttr(rel->rd_att, attnum - 1);
+    HeapTuple tup = SearchSysCache2(ATTNUM, ObjectIdGetDatum(rel->rd_id), Int16GetDatum(attnum));
+    if (!HeapTupleIsValid(tup))
+        elog(ERROR, "missing catalog attribute %d", attnum);
+    ((Form_pg_attribute)GETSTRUCT(tup))->attnotnull = attr->attnotnull = true;
+    ReleaseSysCache(tup);
+    if (!rel->rd_att->constr)
+        rel->rd_att->constr = palloc0(sizeof(TupleConstr));
+    rel->rd_att->constr->has_not_null = true;
+#if PG_VERSION_NUM >= 180000
+    TupleDescCompactAttr(rel->rd_att, attnum - 1)->attnullability = ATTNULLABLE_VALID;
+#endif
+    if (altering_index) {
+        EditTable *entry = table(get_namespace_name(RelationGetNamespace(rel)),
+                                 RelationGetRelationName(rel), false);
+        List *cols = pgwhatif_items(entry->original, "columns");
+        ListCell *cell = list_nth_cell(cols, attnum - 1);
+        JsonbValue no = {.type = jbvBool, .val.boolean = false};
+        JsonbContainer *col = replace_field(pgwhatif_object(lfirst(cell)), "nullable", &no);
+#if PG_VERSION_NUM >= 180000
+        HeapTuple nn = findNotNullConstraint(rel->rd_id, NameStr(attr->attname));
+        if (nn)
+            col = set_string(col, "not_null_name",
+                             NameStr(((Form_pg_constraint)GETSTRUCT(nn))->conname));
+#endif
+        lfirst(cell) = document(col);
+        entry->original = replace_field(entry->original, "columns", array(cols));
+        entry->changed = true;
+    }
+}
+
+static void alter_table(AlterTableStmt *stmt, const char *sql)
+{
+    RangeVar *rv = stmt->relation;
+    if (!rv->schemaname || rv->catalogname)
+        elog(ERROR, "provide a schema-qualified table");
+    table(rv->schemaname, rv->relname, false);
+    Oid caller;
+    int context;
+    GetUserIdAndSecContext(&caller, &context);
+    SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, context);
+    PlannedStmt *plan = makeNode(PlannedStmt);
+    plan->commandType = CMD_UTILITY;
+    plan->utilityStmt = (Node *)stmt;
+    AlterTableUtilityContext utility = {
+        .pstmt = plan, .queryString = sql, .relid = RangeVarGetRelid(rv, NoLock, false)};
+    altering_index = true;
+    AlterTable(stmt, AlterTableGetLockLevel(stmt->cmds), &utility);
+    altering_index = false;
+    SetUserIdAndSecContext(caller, context);
+}
+
+static void dependency(Oid index, Oid refclass, Oid refid, char type)
+{
+    FormData_pg_depend row = {.classid = RelationRelationId,
+                              .objid = index,
+                              .refclassid = refclass,
+                              .refobjid = refid,
+                              .deptype = type};
+    pgwhatif_catalog_fixed(DependRelationId, Natts_pg_depend, &row, sizeof(row));
+}
+
+/* Serialize the deletion order chosen by PostgreSQL. Incomplete captures
+ * have no dependency object to visit, so refuse those at the storage boundary. */
+void pgwhatif_delete_object(const ObjectAddress *object)
+{
+    if (object->classId != RelationRelationId || object->objectSubId)
+        elog(ERROR, "snapshot can remove only indexes");
+    Relation index = pgwhatif_model_open(object->objectId, false);
+    if (!index->rd_index)
+        elog(ERROR, "object is not an index in the snapshot");
+    Relation rel = pgwhatif_model_open(index->rd_index->indrelid, false);
+    const char *schema = get_namespace_name(RelationGetNamespace(rel));
+    const char *name = RelationGetRelationName(index);
+    EditTable *entry = table(schema, RelationGetRelationName(rel), false);
+    ListCell *lc;
+    foreach (lc, entry->indexes) {
+        JsonbContainer *spec = pgwhatif_object(lfirst(lc));
+        if (strcmp(index_name(spec), name))
             continue;
-        foreach (ic, entry->indexes) {
-            JsonbContainer *idx = pgwhatif_object(lfirst(ic));
-            char *definition = pgwhatif_string_field(idx, "definition", "");
-            IndexStmt *ddl = *definition ? pgwhatif_index_statement(definition) : NULL;
-            char *idxname = pgwhatif_string_field(idx, "name", ddl ? ddl->idxname : NULL);
-            if (strcmp(idxname, name))
-                continue;
-            if (pgwhatif_index_referenced(schema, name))
-                elog(ERROR, "cannot drop index %s: a foreign key may depend on it", name);
-            if (!dependent && pgwhatif_field(idx, "parent_index"))
-                elog(ERROR, "index %s belongs to a partitioned index", name);
-            if (pgwhatif_flag(idx, "primary", false) || !pgwhatif_flag(idx, "immediate", true) ||
-                pgwhatif_flag(idx, "constraint",
-                              ddl ? ddl->unique : pgwhatif_flag(idx, "unique", false)))
-                elog(ERROR,
-                     "cannot drop index %s without independent, non-constraint index metadata",
-                     name);
-            if (pgwhatif_field(entry->original, "partition_by") &&
-                !pgwhatif_field(idx, "constraint"))
-                elog(ERROR, "partitioned index %s is missing its dependency metadata", name);
-            entry->changed = true;
-            entry->indexes = foreach_delete_current(entry->indexes, ic);
-            found = true;
-            break;
-        }
-    }
-    if (!found && !missing_ok)
-        elog(ERROR, "index %s.%s does not exist", schema, name);
-    if (!found)
+        if (pgwhatif_index_referenced(schema, name))
+            elog(ERROR, "cannot drop index %s: a foreign key may depend on it", name);
+        if (!pgwhatif_field(spec, "constraint") &&
+            (index->rd_index->indisunique || rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE))
+            elog(ERROR, "index %s lacks complete constraint dependency metadata", name);
+        entry->indexes = foreach_delete_current(entry->indexes, lc);
+        entry->changed = true;
         return;
+    }
+    elog(ERROR, "index %s is outside the supplied snapshot", name);
+}
+
+static void drop_indexes(DropStmt *drop)
+{
+    ListCell *lc;
+    if (drop->concurrent || drop->behavior != DROP_RESTRICT)
+        elog(ERROR, "unsupported DROP INDEX CONCURRENTLY or CASCADE");
+    foreach (lc, drop->objects) {
+        RangeVar *name = makeRangeVarFromNameList(lfirst(lc));
+        if (name->catalogname || !name->schemaname)
+            elog(ERROR, "provide a schema-qualified DROP INDEX name");
+    }
     foreach (lc, ordered) {
         EditTable *entry = lfirst(lc);
-        List *children = NIL;
-        foreach (ic, entry->indexes) {
-            JsonbContainer *idx = pgwhatif_object(lfirst(ic));
-            if (!strcmp(pgwhatif_string_field(idx, "parent_schema", ""), schema) &&
-                !strcmp(pgwhatif_string_field(idx, "parent_index", ""), name))
-                children = lappend(children, pgwhatif_string_field(idx, "name", NULL));
+        Relation rel = pgwhatif_snapshot_lookup(entry->original, "schema", "name");
+        ListCell *cell;
+        foreach (cell, entry->indexes) {
+            JsonbContainer *spec = pgwhatif_object(lfirst(cell));
+            Oid id = get_relname_relid(index_name(spec), RelationGetNamespace(rel));
+            Oid constraint = get_relation_idx_constraint_oid(rel->rd_id, id);
+            if (OidIsValid(constraint))
+                dependency(id, ConstraintRelationId, constraint, DEPENDENCY_INTERNAL);
+            if (pgwhatif_field(spec, "parent_index")) {
+                const char *ns =
+                    pgwhatif_string_field(spec, "parent_schema", NameStr(entry->key.schema));
+                Oid parent = get_relname_relid(pgwhatif_string_field(spec, "parent_index", NULL),
+                                               get_namespace_oid(ns, false));
+                if (!OidIsValid(parent))
+                    elog(ERROR, "partitioned index is missing from the snapshot");
+                dependency(id, RelationRelationId, parent, DEPENDENCY_PARTITION_PRI);
+                dependency(id, RelationRelationId, rel->rd_id, DEPENDENCY_PARTITION_SEC);
+            }
         }
-        foreach (ic, children)
-            drop_index(NameStr(entry->key.schema), lfirst(ic), true, false);
     }
+    Oid caller;
+    int context;
+    GetUserIdAndSecContext(&caller, &context);
+    SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, context);
+    RemoveRelations(drop);
+    SetUserIdAndSecContext(caller, context);
 }
 
 char *pgwhatif_apply(JsonbContainer *snap, const char *sql)
@@ -628,53 +794,65 @@ char *pgwhatif_apply(JsonbContainer *snap, const char *sql)
                                    : pstrdup(sql + raw->stmt_location);
         statement_number++;
         statement_offset = raw->stmt_location;
-        if (IsA(stmt, IndexStmt)) {
+        if (IsA(stmt, AlterTableStmt)) {
+            pgwhatif_index_constraint((AlterTableStmt *)stmt);
+            alter_table((AlterTableStmt *)stmt, text);
+        } else if (IsA(stmt, IndexStmt)) {
             IndexStmt *idx = pgwhatif_index_statement(text);
             if (idx->if_not_exists)
                 elog(ERROR, "unsupported CREATE INDEX IF NOT EXISTS");
-            pgwhatif_record_index(idx, text, NULL, NULL);
-            pgwhatif_snapshot_index(idx, NULL, text, true);
+            bool named = idx->idxname != NULL;
+            Oid oid = pgwhatif_snapshot_index(idx, NULL, text);
+            pgwhatif_record_index(idx, oid, named ? text : NULL, NULL, NULL);
         } else if (IsA(stmt, CreateStmt)) {
-            JsonbContainer *obj = create_table(
-                (CreateStmt *)linitial_node(RawStmt, raw_parser(text, RAW_PARSE_DEFAULT))->stmt,
-                text);
-            add_table(document(obj));
-            if (pgwhatif_field(obj, "partition_parent") || pgwhatif_field(obj, "partition_by")) {
-                pgwhatif_snapshot_reset();
-                pgwhatif_load_snapshot(materialize(snap));
-            } else {
-                pgwhatif_snapshot_table(obj);
-                pgwhatif_snapshot_indexes(obj);
-                if (pgwhatif_items(obj, "foreign_keys"))
-                    pgwhatif_foreign_keys(obj, true);
-                pgwhatif_settings(snap);
+            CreateStmt *create = castNode(
+                CreateStmt, linitial_node(RawStmt, raw_parser(text, RAW_PARSE_DEFAULT))->stmt);
+            List *after = NIL, *fks = NIL;
+            JsonbContainer *obj = create_table(create, text, &after, &fks);
+            EditTable *entry =
+                table(edit_schema(create->relation), create->relation->relname, false);
+            entry->original = obj;
+            Relation added = defined_relation;
+            defined_relation = NULL;
+            entry->changed = true;
+            ListCell *cell;
+            foreach (cell, after) {
+                Node *command = lfirst(cell);
+                if (IsA(command, AlterTableStmt)) {
+                    alter_table(castNode(AlterTableStmt, command), text);
+                    continue;
+                }
+                IndexStmt *stmt = castNode(IndexStmt, command);
+                if (stmt->tableSpace)
+                    elog(ERROR, "unsupported index tablespace");
+#if PG_VERSION_NUM >= 180000
+                if (stmt->iswithoutoverlaps)
+                    elog(ERROR, "temporal keys require WITHOUT OVERLAPS catalog metadata");
+#endif
+                Oid oid = pgwhatif_snapshot_index(stmt, NULL, text);
+                pgwhatif_record_index(stmt, oid, NULL, NULL, NULL);
             }
-            Relation added = pgwhatif_snapshot_lookup(obj, "schema", "name");
-            if (!pgwhatif_field(obj, "partition_parent")) {
-                for (int i = 1; i <= added->rd_att->natts; i++)
-                    pgwhatif_prepare_default(added, i);
-                pgwhatif_prepare_checks(added);
-                if (pgwhatif_field(obj, "partition_by") && pgwhatif_items(obj, "foreign_keys"))
-                    pgwhatif_foreign_keys(obj, true);
+            List *foreign_keys = NIL;
+            ListCell *fk;
+            foreach (fk, fks)
+                foreign_keys =
+                    lappend(foreign_keys, foreign_key(added, lfirst_node(Constraint, fk)));
+            if (foreign_keys)
+                entry->original =
+                    replace_field(entry->original, "foreign_keys", array(foreign_keys));
+            if (create->partbound) {
+                RangeVar *parent = linitial_node(RangeVar, create->inhRelations);
+                pgwhatif_refresh_partitions(RangeVarGetRelid(parent, NoLock, false));
             }
         } else if (IsA(stmt, DropStmt) && ((DropStmt *)stmt)->removeType == OBJECT_INDEX) {
-            DropStmt *drop = (DropStmt *)stmt;
-            ListCell *obj;
-            if (drop->concurrent || drop->behavior != DROP_RESTRICT)
-                elog(ERROR, "unsupported DROP INDEX CONCURRENTLY or CASCADE");
-            foreach (obj, drop->objects) {
-                List *parts = lfirst(obj);
-                RangeVar *r = makeRangeVarFromNameList(parts);
-                if (r->catalogname || !r->schemaname)
-                    elog(ERROR, "provide a schema-qualified DROP INDEX name");
-                drop_index(r->schemaname, r->relname, false, drop->missing_ok);
-            }
+            drop_indexes((DropStmt *)stmt);
             /* Rebuild the overlay so subsequent statements see drops, including
              * reused names, and validate remaining foreign keys. */
             pgwhatif_snapshot_reset();
             pgwhatif_load_snapshot(materialize(snap));
         } else
-            elog(ERROR, "snapshot edits accept CREATE TABLE, CREATE INDEX and DROP INDEX");
+            elog(ERROR, "snapshot edits accept CREATE TABLE, CREATE INDEX, DROP INDEX and ALTER "
+                        "TABLE ADD PRIMARY KEY, UNIQUE or EXCLUDE");
     }
     snap = materialize(snap);
     snap = replace_field(snap, "version",

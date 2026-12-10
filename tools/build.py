@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 
 from catalog_image import generate as catalog_image
+from catalog_image import pg_config_path
 from extraction import PUBLIC_ABI, audit_native, extract
 from fmgr import fmgr_table
 from overlay import ROOT, overlay
@@ -154,6 +155,10 @@ def reference(source, version):
                 },
             )
             data.rename(template)
+    # Stock comparisons read the B-tree fast-root level through pageinspect.
+    if not (pg_config_path(base, "--sharedir") / "extension/pageinspect.control").is_file():
+        configure(source, build, prefix)
+        run(["make", "-s", f"-j{JOBS}", "-C", "contrib/pageinspect", "install"], build)
     return base
 
 
@@ -320,7 +325,7 @@ def engine(source, base, out, target):
 
 
 def lint_c(source: Path, base: Path):
-    server_headers = base / "reference/include/postgresql/server"
+    server_headers = pg_config_path(base, "--includedir-server")
     with tempfile.TemporaryDirectory(dir=base) as directory:
         generated = Path(directory)
         catalog_image(base, generated / "catalog_image.inc")

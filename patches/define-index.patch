@@ -1,0 +1,131 @@
+--- a/src/backend/commands/indexcmds.c
++++ b/src/backend/commands/indexcmds.c
+@@ -74,2 +74,5 @@
+ #include "utils/syscache.h"
++#ifdef PGWHATIF_STANDALONE
++#include "index_attributes.inc"
++#endif
+ 
+@@ -1265,2 +1268,13 @@
+ 
++#ifdef PGWHATIF_STANDALONE
++	standalone_index = (PgwhatifIndexDefinition){
++		.name = indexRelationName, .info = indexInfo,
++#if PG_VERSION_NUM >= 170000
++		.opclass_options = opclassOptions, .collations = collationIds, .opclasses = opclassIds,
++#else
++		.opclass_options = indexInfo->ii_OpclassOptions, .collations = collationObjectId, .opclasses = classObjectId,
++#endif
++		.options = coloptions, .reloptions = reloptions, .valid = !(flags & INDEX_CREATE_INVALID)
++	};
++#endif
+ 	indexRelationId =
+--- a/src/backend/utils/adt/ruleutils.c
++++ b/src/backend/utils/adt/ruleutils.c
+@@ -2216,3 +2216,7 @@
+ 	ScanKeyData scankey[1];
++#ifdef PGWHATIF_STANDALONE
++	Snapshot	snapshot = NULL; /* The catalog scan reads the request's immutable overlay. */
++#else
+ 	Snapshot	snapshot = RegisterSnapshot(GetTransactionSnapshot());
++#endif
+ 	Relation	relation = table_open(ConstraintRelationId, AccessShareLock);
+@@ -2237,3 +2241,5 @@
+ 
++#ifndef PGWHATIF_STANDALONE
+ 	UnregisterSnapshot(snapshot);
++#endif
+ 
+--- a/src/backend/catalog/index.c
++++ b/src/backend/catalog/index.c
+@@ -22,2 +22,5 @@
+ #include "postgres.h"
++#ifdef PGWHATIF_STANDALONE
++#include "pgwhatif.h"
++#endif
+ 
+@@ -667,3 +670,7 @@
+ 	 */
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_store_tuple(IndexRelationId, tuple);
++#else
+ 	CatalogTupleInsert(pg_index, tuple);
++#endif
+ 
+@@ -673,4 +680,14 @@
+ 	table_close(pg_index, RowExclusiveLock);
+ 	heap_freetuple(tuple);
+ }
++#ifdef PGWHATIF_STANDALONE
++void
++pgwhatif_write_index(Oid id, Oid heap, PgwhatifIndexDefinition *def,
++					 bool primary, bool exclusion, bool immediate, bool valid)
++{
++	UpdateIndexRelation(id, heap, InvalidOid, def->info, def->collations,
++						def->opclasses, def->options, primary, exclusion, immediate, valid, true);
++}
++#endif
++
+ 
+@@ -935,3 +952,11 @@
+ 
++#ifdef PGWHATIF_STANDALONE
++	/* The request owns relation identifiers and descriptors. Stop before
++	 * checking the filesystem for a free relfilenumber. */
++	pgwhatif_set_index_descriptor(indexTupDesc);
++	table_close(pg_class, RowExclusiveLock);
++	return InvalidOid;
++#endif
++
+ 	/*
+ 	 * Allocate an OID for the index, unless we were told what to use.
+@@ -2014,2 +2039,6 @@
+ 	ObjectAddressSet(myself, ConstraintRelationId, conOid);
++#ifdef PGWHATIF_STANDALONE
++	/* The snapshot records index ownership. There are no dependency rows or triggers. */
++	return myself;
++#endif
+ 	ObjectAddressSet(idxaddr, RelationRelationId, indexRelationId);
+--- a/src/backend/catalog/pg_constraint.c
++++ b/src/backend/catalog/pg_constraint.c
+@@ -15,2 +15,5 @@
+ #include "postgres.h"
++#ifdef PGWHATIF_STANDALONE
++#include "pgwhatif.h"
++#endif
+ 
+@@ -187,4 +190,8 @@
+ 
++#ifdef PGWHATIF_STANDALONE
++	conOid = pgwhatif_next_oid();
++#else
+ 	conOid = GetNewOidWithIndex(conDesc, ConstraintOidIndexId,
+ 								Anum_pg_constraint_oid);
++#endif
+ 	values[Anum_pg_constraint_oid - 1] = ObjectIdGetDatum(conOid);
+@@ -252,2 +259,7 @@
+ 
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_store_tuple(ConstraintRelationId, tup);
++	table_close(conDesc, RowExclusiveLock);
++	return conOid;
++#endif
+ 	CatalogTupleInsert(conDesc, tup);
+@@ -420,4 +432,8 @@
+ 	SysScanDesc conscan;
+ 	ScanKeyData skey[3];
++#ifdef PGWHATIF_STANDALONE
++	if (conCat == CONSTRAINT_RELATION && pgwhatif_declared_constraint(InvalidOid, objId, conname))
++		return true;
++#endif
+ 
+ 	conDesc = table_open(ConstraintRelationId, AccessShareLock);
+@@ -464,4 +480,8 @@
+ 	SysScanDesc conscan;
+ 	ScanKeyData skey[2];
++#ifdef PGWHATIF_STANDALONE
++	if (pgwhatif_declared_constraint(namespaceid, InvalidOid, conname))
++		return true;
++#endif
+ 
+ 	conDesc = table_open(ConstraintRelationId, AccessShareLock);

@@ -2,6 +2,8 @@ import pytest
 
 from pgwhatif import Column, IndexDefinition, PlanError, Relation, Snapshot, plan
 
+pytestmark = pytest.mark.usefixtures("run_request")
+
 
 def test_index_lookup(major):
     definition = IndexDefinition('CREATE INDEX "By.Id" ON public.orders(id)')
@@ -50,11 +52,11 @@ def test_partition_indexes_follow_the_parent(major):
     """)
     with pytest.raises(ValueError, match="individual partitions"):
         snapshot.relation("events").resize(10_000)
-    with pytest.raises(PlanError, match="partition key"):
+    with pytest.raises(PlanError, match="partitioning columns"):
         snapshot.apply("CREATE UNIQUE INDEX by_label ON public.events(label)")
     for name in ("already_here", "archive_n_idx"):
         assert snapshot.index(name).parent_index == "by_day"
-    with pytest.raises(PlanError, match="belongs to"):
+    with pytest.raises(PlanError, match="requires it"):
         snapshot.apply("DROP INDEX public.archive_n_idx")
     assert all(not r.indexes for r in snapshot.apply("DROP INDEX public.by_day").relations)
 
@@ -74,7 +76,7 @@ def test_schema_expressions_and_foreign_keys(apply, check):
     )
     child = snapshot["relations"][1]
     assert child["foreign_keys"][0]["ref_columns"] == ["id"]
-    assert child["checks"][0]["expression"] == "price > 0"
+    assert child["checks"][0]["expression"] == "(price > 0)"
     result = check("INSERT INTO child(id) VALUES(3)", snapshot)
     assert result["explain"][0]["Plan"]["Plans"][0]["Output"] == ["3", "5", "NULL::integer"]
 
@@ -87,10 +89,9 @@ def test_schema_expressions_and_foreign_keys(apply, check):
         ("CREATE TABLE IF NOT EXISTS p (a text)", "IF NOT EXISTS"),
         ("CREATE TEMP TABLE t (a int)", "plain CREATE TABLE"),
         ("CREATE TABLE t (a int, UNIQUE(a, a))", "appears twice"),
-        ("CREATE TABLE t (a int) WITH (parallel_workers=0)", "options"),
+        ("CREATE TABLE t (a int) WITH (toast.fillfactor=50)", "auxiliary"),
         ("CREATE TABLE t (a int) TABLESPACE pg_default", "tablespace"),
         ("CREATE TABLE t AS SELECT 1 AS a", "snapshot edits accept"),
-        ("CREATE TABLE t (a int UNIQUE DEFERRABLE)", "deferrable"),
         ("CREATE TABLE t (a text COLLATE missing)", "collation"),
     ],
 )

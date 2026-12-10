@@ -3,57 +3,83 @@
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import asdict
 
 import pytest
 from reference_db import (
-    BULK_INSERT,
-    CORRELATED_QUERIES,
+    CAPTURE,
+    DATA,
     GROUP_ACCOUNTS,
-    GROUP_REDUNDANT,
     JOIN_ACCOUNTS,
-    NULL_MEMOS,
-    REFERENCE_QUERIES,
-    capture_reference,
+    LOOKUP,
+    QUERIES,
+    reference_relations,
+    stock_explain,
+    stock_server,
 )
 
-from pgwhatif import Column, Index, PlanError, Relation, Snapshot, describe_index, plan
+from pgwhatif import Column, Index, PlanError, Relation, Snapshot, describe_index, plan, versions
 
-QUERY = "SELECT id FROM orders WHERE id = $1"
+
+@pytest.fixture
+def recorded_plan(capture_query, majors):
+    snapshot = Snapshot.from_json((capture_query.parent / "snapshot.json").read_bytes())
+    if snapshot.version not in versions:
+        pytest.fail(f"{capture_query.parent.name}/snapshot.json needs a supported PostgreSQL major")
+    if snapshot.version not in majors:
+        pytest.skip(f"Captured on PostgreSQL {snapshot.version}")
+    options_path = capture_query.with_suffix(".options.json")
+    options = json.loads(options_path.read_text()) if options_path.exists() else {}
+    if not isinstance(options, dict) or options.keys() - {"mode", "parameter_types", "parameters"}:
+        pytest.fail(f"Invalid plan options in {options_path}")
+    [document] = json.loads(capture_query.with_suffix(".plan.json").read_text())
+    return capture_query.read_text(), snapshot, options, document["Plan"]
+
+
+def test_recorded_plan(recorded_plan):
+    sql, snapshot, options, expected = recorded_plan
+    assert plan(sql, snapshot=snapshot, trace=False, **options).root.to_dict() == expected
 
 
 @pytest.fixture(scope="module")
-def stock(release):
-    return capture_reference(release)
+def server(release):
+    with stock_server(release) as sql:
+        sql((DATA / "schema.sql").read_text())
+        yield sql
+
+
+@pytest.fixture(scope="module")
+def relations(server):
+    return reference_relations(server)
 
 
 @pytest.fixture
-def snapshot(stock):
-    return {"format": 1, "relations": [copy.deepcopy(stock.relations["orders"])]}
+def indexed_snapshot(relations):
+    return {"relations": [copy.deepcopy(relations["orders"])]}
 
 
 @pytest.fixture
-def indexed_snapshot(stock, snapshot):
-    snapshot["relations"][0]["indexes"] = [
-        {
-            "name": "orders_id",
-            "columns": ["id"],
-            "pages": stock.index_pages,
-            "tree_height": 1,
-        }
-    ]
-    return snapshot
+def snapshot(relations):
+    orders = copy.deepcopy(relations["orders"])
+    del orders["indexes"]
+    return {"relations": [orders]}
 
 
-def test_generic_plan_and_estimator(check, snapshot, stock):
-    baseline = check(QUERY, snapshot)
-    assert baseline["explain"][0]["Plan"] == stock.heap[0]["Plan"]
+@pytest.fixture(scope="module")
+def heap_plan(server):
+    return stock_explain(server, LOOKUP, setup="DROP INDEX orders_id;")
+
+
+def test_generic_plan_and_estimator(check, snapshot, heap_plan):
+    baseline = check(LOOKUP, snapshot)
+    assert baseline["explain"][0]["Plan"] == heap_plan[0]["Plan"]
     assert any(
         e.get("function") == "eqsel" and e["columns"] == ["orders.id"] for e in baseline["trace"]
     )
 
 
-def test_hypothetical_index(check, snapshot, major, cases, apply):
+def test_hypothetical_index(check, snapshot, major, apply):
     # Exercise candidate DDL through the same public interface an advisor would use.
     ddl = """
         CREATE INDEX candidate ON public.orders (id DESC NULLS LAST)
@@ -69,7 +95,6 @@ def test_hypothetical_index(check, snapshot, major, cases, apply):
         "unique": False,
         "partial": True,
     }
-    cases.append({"request": {"describe_index": ddl}, "result": parsed})
     proposed = copy.deepcopy(apply(snapshot, ddl))
     proposed["relations"][0]["indexes"][-1].update(pages=2, rows=100, tree_height=0)
     candidate = check(
@@ -78,7 +103,26 @@ def test_hypothetical_index(check, snapshot, major, cases, apply):
     )
     assert candidate["explain"][0]["Plan"]["Index Name"] == "candidate"
     assert candidate["explain"][0]["Plan"]["Node Type"] == "Index Only Scan"
-    assert "candidate" not in str(check(QUERY, proposed)["explain"])
+    assert "candidate" not in str(check(LOOKUP, proposed)["explain"])
+
+
+def test_partial_covering_index_matches_stock(server, snapshot, apply, check):
+    ddl = "CREATE INDEX sample_orders ON public.orders(id) INCLUDE (status) WHERE id % 100 = 0"
+    sql = "SELECT status FROM orders WHERE id = $1 AND id % 100 = 0"
+    # The heap fixture has no indexes. Match it on stock inside a rolled-back transaction.
+    setup = f"DROP INDEX orders_id; {ddl};"
+    capture = server(f"BEGIN; {setup} {CAPTURE} ROLLBACK;")
+    [measured] = next(
+        r["indexes"] for r in map(json.loads, capture.splitlines()) if r["name"] == "orders"
+    )
+    scenario = apply(snapshot, ddl)
+    [candidate] = scenario["relations"][0]["indexes"]
+    candidate.update({key: measured[key] for key in ("rows", "pages", "tree_height")})
+    expected = stock_explain(server, sql, setup=setup)[0]["Plan"]
+    assert (
+        expected["Node Type"] == "Index Only Scan" and expected["Index Name"] == candidate["name"]
+    )
+    assert check(sql, scenario)["explain"][0]["Plan"] == expected
 
 
 @pytest.mark.parametrize(
@@ -129,37 +173,22 @@ def test_invalid_index(apply, snapshot, invalid):
         apply(snapshot, invalid)
 
 
-def test_existing_index(check, indexed_snapshot, stock):
-    result = check(QUERY, indexed_snapshot)
-    assert result["explain"][0]["Plan"] == stock.indexed[0]["Plan"]
-    assert stock.indexed[0]["Plan"]["Node Type"] != stock.heap[0]["Plan"]["Node Type"]
+@pytest.mark.parametrize("name", QUERIES)
+def test_plan_matches_stock(name, check, relations, server):
+    sql = QUERIES[name]
+    expected = stock_explain(server, sql)[0]["Plan"]
+    assert check(sql, {"relations": list(relations.values())})["explain"][0]["Plan"] == expected
 
 
-@pytest.mark.parametrize("sql", (*REFERENCE_QUERIES, BULK_INSERT))
-def test_plan_matches_stock(sql, check, indexed_snapshot, stock):
-    reference = stock.plans[sql]
-    assert check(sql, indexed_snapshot)["explain"][0]["Plan"] == reference[0]["Plan"]
-
-
-@pytest.mark.parametrize("sql", CORRELATED_QUERIES)
-def test_extended_statistics_match_stock(sql, stock, check):
-    table = stock.relations["correlated"]
-    reference = stock.plans[sql][0]["Plan"]
-    baseline = check(sql, {"relations": [table]})["explain"][0]["Plan"]
-    assert baseline["Plan Rows"] != reference["Plan Rows"]
-    stats = [
-        {
-            "columns": ["a", "b"],
-            "ndistinct": [{"columns": ["a", "b"], "count": 100}],
-            "dependencies": [
-                {"determinants": [left], "dependent": right, "degree": 1}
-                for left, right in (("a", "b"), ("b", "a"))
-            ],
-        }
-    ]
-    scenario = {**table, "extended_statistics": stats}
-    assert check(sql, {"relations": [scenario]})["explain"][0]["Plan"] == reference
-    inherited = {**table, "extended_statistics": [{**stats[0], "inherited": True}]}
+@pytest.mark.parametrize("name", ("correlated/filter", "correlated/group"))
+def test_inherited_statistics_do_not_apply_to_heap(name, relations, server, check):
+    sql = QUERIES[name]
+    table = relations["correlated"]
+    plain = {**table, "extended_statistics": []}
+    baseline = check(sql, {"relations": [plain]})["explain"][0]["Plan"]
+    assert baseline["Plan Rows"] != stock_explain(server, sql)[0]["Plan"]["Plan Rows"]
+    [stats] = table["extended_statistics"]
+    inherited = {**table, "extended_statistics": [{**stats, "inherited": True}]}
     assert check(sql, {"relations": [inherited]})["explain"][0]["Plan"] == baseline
 
 
@@ -196,31 +225,12 @@ def test_extended_distinct_counts_require_all_subsets(snapshot, check):
         }
     ]
     with pytest.raises(PlanError, match="incomplete extended distinct counts"):
-        check(QUERY, snapshot)
+        check(LOOKUP, snapshot)
 
 
 @pytest.fixture
-def billing_snapshot(stock):
-    accounts = copy.deepcopy(stock.relations["accounts"])
-    invoices = copy.deepcopy(stock.relations["invoices"])
-    keys = ["region", "account"]
-    accounts["indexes"] = [
-        {
-            "name": "accounts_pkey",
-            "primary": True,
-            "columns": keys,
-            "unique": True,
-            "pages": stock.account_index_pages,
-            "tree_height": 0,
-        }
-    ]
-    invoices["foreign_keys"] = [{"columns": keys, "ref_relation": "accounts", "ref_columns": keys}]
-    return {"relations": [accounts, invoices]}
-
-
-@pytest.mark.parametrize("sql", [JOIN_ACCOUNTS, NULL_MEMOS, GROUP_ACCOUNTS, GROUP_REDUNDANT])
-def test_join_matches_stock(check, billing_snapshot, stock, sql):
-    assert check(sql, billing_snapshot)["explain"][0]["Plan"] == stock.plans[sql][0]["Plan"]
+def billing_snapshot(relations):
+    return {"relations": copy.deepcopy([relations["accounts"], relations["invoices"]])}
 
 
 @pytest.mark.parametrize("metadata", [{"primary": False}, {"immediate": False}])
@@ -246,19 +256,23 @@ def test_foreign_key_without_backing_index(check, billing_snapshot):
     assert any("no matching immediate unique index" in warning for warning in result["warnings"])
 
 
-def test_foreign_key_join_estimate(check, billing_snapshot, stock):
+def test_foreign_key_join_estimate(check, billing_snapshot, server):
     # The two key columns are correlated. Only the FK tells the planner that each
     # invoice matches one account when both equality clauses apply together.
     del billing_snapshot["relations"][1]["foreign_keys"]
-    reference = stock.unconstrained_join[0]["Plan"]
-    assert reference["Plan Rows"] < stock.plans[JOIN_ACCOUNTS][0]["Plan"]["Plan Rows"]
+    reference = stock_explain(
+        server, JOIN_ACCOUNTS, setup="ALTER TABLE invoices DROP CONSTRAINT account_fk;"
+    )[0]["Plan"]
+    assert reference["Plan Rows"] < stock_explain(server, JOIN_ACCOUNTS)[0]["Plan"]["Plan Rows"]
     assert check(JOIN_ACCOUNTS, billing_snapshot)["explain"][0]["Plan"] == reference
 
 
-def test_join_with_nondefault_cost(check, billing_snapshot, stock):
+def test_join_with_nondefault_cost(check, billing_snapshot, server):
     billing_snapshot["settings"] = {"seq_page_cost": "2"}
-    reference = stock.expensive_join[0]["Plan"]
-    assert reference["Total Cost"] != stock.plans[JOIN_ACCOUNTS][0]["Plan"]["Total Cost"]
+    reference = stock_explain(server, JOIN_ACCOUNTS, setup="SET LOCAL seq_page_cost = 2;")[0][
+        "Plan"
+    ]
+    assert reference["Total Cost"] != stock_explain(server, JOIN_ACCOUNTS)[0]["Plan"]["Total Cost"]
     assert check(JOIN_ACCOUNTS, billing_snapshot)["explain"][0]["Plan"] == reference
 
 
@@ -278,14 +292,18 @@ def test_snapshot_clock(check):
         check(sql, {})
 
 
-def test_missing_distribution_statistics(check, indexed_snapshot, stock):
-    result = check("SELECT id FROM orders WHERE status = 1", indexed_snapshot, mode="custom")
-    assert result["explain"][0]["Plan"]["Plan Rows"] != stock.skewed[0]["Plan"]["Plan Rows"]
+def test_missing_distribution_statistics(check, indexed_snapshot, server):
+    sql = "SELECT id FROM orders WHERE status = 1"
+    result = check(sql, indexed_snapshot, mode="custom")
+    assert (
+        result["explain"][0]["Plan"]["Plan Rows"]
+        != stock_explain(server, sql)[0]["Plan"]["Plan Rows"]
+    )
     assert any("histogram" in warning for warning in result["warnings"])
 
 
 def test_custom_parameters(check, indexed_snapshot):
-    bound = check(QUERY, indexed_snapshot, mode="custom", parameters=[42])
+    bound = check(LOOKUP, indexed_snapshot, mode="custom", parameters=[42])
     assert bound["explain"][0]["Plan"]["Index Cond"] == "(orders.id = 42)"
 
 
@@ -471,21 +489,20 @@ def test_source_spans_and_decisions(check, indexed_snapshot):
     } <= spans
 
 
-def test_observed_plans(major, stock, indexed_snapshot, check, cases):
-    heap = stock.heap
+def test_observed_plans(major, heap_plan, indexed_snapshot, check):
+    heap = heap_plan
     observed = plan(heap, version=major).to_dict()
     assert observed["origin"] == "observed" and observed["explain"] == heap
-    cases.append({"request": {"explain": heap}, "result": observed})
-    compared = check(QUERY, indexed_snapshot, explain=heap)
+    compared = check(LOOKUP, indexed_snapshot, explain=heap)
     assert compared["observed"] == heap
     line = "Seq Scan on orders  (cost=0.00..3.50 rows=5 width=4) (actual rows=3 loops=1)"
     imported = plan(line, version=major).to_dict()
     assert imported["explain"][0]["Plan"]["Actual Rows"] == 3
     assert imported["explain"][0]["Plan"]["Relation Name"] == "orders"
-    cases.append({"request": {"explain": line}, "result": imported})
 
 
-def test_text_explain_precision_and_quoted_identifiers(major, cases):
+@pytest.mark.usefixtures("run_request")
+def test_text_explain_precision_and_quoted_identifiers(major):
     text = (
         'Seq Scan on "odd.schema"."sales$2026 (cost=old)""!" "q/1"  '
         "(cost=12345.67..154327.45 rows=12345678 width=8) "
@@ -513,4 +530,3 @@ def test_text_explain_precision_and_quoted_identifiers(major, cases):
         23456.789,
         34567.891,
     )
-    cases.append({"request": {"explain": text}, "result": imported.to_dict()})

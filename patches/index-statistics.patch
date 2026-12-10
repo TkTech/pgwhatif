@@ -24,13 +24,6 @@
 +					  PointerGetDatum(&result));
 +	return result.canReturnData;
  }
---- a/src/backend/commands/indexcmds.c
-+++ b/src/backend/commands/indexcmds.c
-@@ -4475,2 +4475,4 @@
- 	LWLockRelease(ProcArrayLock);
- }
-+
-+#include "index_attributes.inc"
 --- a/src/backend/optimizer/util/plancat.c
 +++ b/src/backend/optimizer/util/plancat.c
 @@ -408,4 +408,4 @@

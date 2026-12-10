@@ -20,6 +20,7 @@
 #include "utils/partcache.h"
 #include "catalog_memory.h"
 #include "snapshot.h"
+#include "pgwhatif.h"
 
 typedef struct ChildBound {
     Relation relation;
@@ -54,53 +55,50 @@ static Family *family(Relation rel, HASHACTION action)
 
 void pgwhatif_partition_key(Relation rel, JsonbContainer *spec)
 {
-    char *strategy = pgwhatif_string_field(spec, "strategy", NULL);
+    const char *strategy = pgwhatif_string_field(spec, "strategy", NULL);
+    const char *definition = pgwhatif_string_field(spec, "definition", "");
     List *keys = pgwhatif_items(spec, "columns");
-    int n = list_length(keys), i = 0;
-    char code;
-    AttrNumber atts[INDEX_MAX_KEYS];
-    Oid classes[INDEX_MAX_KEYS], collations[INDEX_MAX_KEYS];
-    Datum values[Natts_pg_partitioned_table] = {0};
-    bool nulls[Natts_pg_partitioned_table] = {0};
-    ListCell *lc;
-    Family *f;
+    if (!strategy ||
+        (strcmp(strategy, "range") && strcmp(strategy, "list") && strcmp(strategy, "hash")))
+        elog(ERROR, "unknown partition strategy");
     if (pgwhatif_items(spec, "expressions") || pgwhatif_items(spec, "opclasses"))
-        elog(ERROR, "unsupported partition key expression or operator class");
-    if (!strcmp(strategy, "range"))
-        code = PARTITION_STRATEGY_RANGE;
-    else if (!strcmp(strategy, "list"))
-        code = PARTITION_STRATEGY_LIST;
-    else if (!strcmp(strategy, "hash"))
-        code = PARTITION_STRATEGY_HASH;
-    else
-        elog(ERROR, "unknown partition strategy %s", strategy);
-    if (n < 1 || n > INDEX_MAX_KEYS || (code == PARTITION_STRATEGY_LIST && n != 1))
-        elog(ERROR, "invalid partition key column count");
-    foreach (lc, keys) {
-        Form_pg_attribute a;
-        atts[i] = get_attnum(rel->rd_id, pgwhatif_string_value(lfirst(lc)));
-        if (atts[i] <= 0)
-            elog(ERROR, "unknown partition key column");
-        a = TupleDescAttr(rel->rd_att, atts[i] - 1);
-        classes[i] = GetDefaultOpClass(a->atttypid, code == PARTITION_STRATEGY_HASH ? HASH_AM_OID
-                                                                                    : BTREE_AM_OID);
-        if (!OidIsValid(classes[i]))
-            elog(ERROR, "no default partition operator class for type %u", a->atttypid);
-        collations[i++] = a->attcollation;
+        elog(
+            ERROR,
+            "partition expressions and operator classes require the complete partition definition");
+    StringInfoData sql;
+    initStringInfo(&sql);
+    appendStringInfoString(&sql, "CREATE TABLE p () PARTITION BY ");
+    if (*definition) {
+        if (keys)
+            elog(ERROR, "supply partition columns or a complete definition");
+        appendStringInfoString(&sql, definition);
+    } else {
+        ListCell *lc;
+        appendStringInfo(&sql, "%s (", strategy);
+        foreach (lc, keys)
+            appendStringInfo(&sql, "%s%s", lc == list_head(keys) ? "" : ", ",
+                             quote_identifier(pgwhatif_string_value(lfirst(lc))));
+        appendStringInfoChar(&sql, ')');
     }
-    values[Anum_pg_partitioned_table_partrelid - 1] = rel->rd_id;
-    values[Anum_pg_partitioned_table_partstrat - 1] = code;
-    values[Anum_pg_partitioned_table_partnatts - 1] = n;
-    values[Anum_pg_partitioned_table_partattrs - 1] = PointerGetDatum(buildint2vector(atts, n));
-    values[Anum_pg_partitioned_table_partclass - 1] = PointerGetDatum(buildoidvector(classes, n));
-    values[Anum_pg_partitioned_table_partcollation - 1] =
-        PointerGetDatum(buildoidvector(collations, n));
-    nulls[Anum_pg_partitioned_table_partexprs - 1] = true;
-    pgwhatif_catalog_insert(PartitionedRelationId, values, nulls);
-    rel->rd_rel->relkind = RELKIND_PARTITIONED_TABLE;
-    rel->rd_rel->relam = InvalidOid;
+    List *raw = raw_parser(sql.data, RAW_PARSE_DEFAULT);
+    if (list_length(raw) != 1 || !IsA(linitial_node(RawStmt, raw)->stmt, CreateStmt))
+        elog(ERROR, "expected one partition definition");
+    CreateStmt *stmt = (CreateStmt *)linitial_node(RawStmt, raw)->stmt;
+    if (!stmt->partspec || stmt->options || stmt->tablespacename || stmt->accessMethod)
+        elog(ERROR, "expected only a partition key");
+#if PG_VERSION_NUM >= 160000
+    if (stmt->partspec->strategy != strategy[0])
+#else
+    if (pg_strcasecmp(stmt->partspec->strategy, strategy))
+#endif
+        elog(ERROR, "inconsistent partition strategy");
+    pgwhatif_define_partition_key(rel, stmt->partspec, sql.data);
+}
+
+void pgwhatif_partition_family(Relation rel)
+{
     rel->rd_partdesc = palloc0(sizeof(PartitionDescData));
-    f = family(rel, HASH_ENTER);
+    Family *f = family(rel, HASH_ENTER);
     f->parent = rel;
     f->children = NIL;
 }
@@ -108,14 +106,31 @@ void pgwhatif_partition_key(Relation rel, JsonbContainer *spec)
 void pgwhatif_attach(Relation child, JsonbContainer *spec)
 {
     Relation parent = pgwhatif_snapshot_lookup(spec, "schema", "name");
-    Family *f = family(parent, HASH_FIND);
-    FormData_pg_inherits link = {0};
     List *parsed;
     CreateStmt *statement;
     ParseState *pstate = make_parsestate(NULL);
-    ChildBound *bound = palloc(sizeof(*bound));
     char *sql =
         psprintf("CREATE TABLE a PARTITION OF b %s", pgwhatif_string_field(spec, "bounds", NULL));
+    parsed = raw_parser(sql, RAW_PARSE_DEFAULT);
+    if (list_length(parsed) != 1 || !IsA(linitial_node(RawStmt, parsed)->stmt, CreateStmt))
+        elog(ERROR, "expected a single partition bound");
+    statement = (CreateStmt *)linitial_node(RawStmt, parsed)->stmt;
+    if (!statement->partbound || statement->partspec || statement->options ||
+        statement->tablespacename || statement->accessMethod || statement->tableElts)
+        elog(ERROR, "expected a partition bound");
+    pstate->p_sourcetext = sql;
+    if (parent->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
+        elog(ERROR, "invalid partition parent for %s", RelationGetRelationName(child));
+    pgwhatif_store_bound(child, parent,
+                         transformPartitionBound(pstate, parent, statement->partbound));
+    free_parsestate(pstate);
+}
+
+void pgwhatif_store_bound(Relation child, Relation parent, PartitionBoundSpec *spec)
+{
+    Family *f = family(parent, HASH_FIND);
+    FormData_pg_inherits link = {0};
+    ChildBound *bound = palloc(sizeof(*bound));
     HeapTuple tuple, modified;
     int key = Anum_pg_class_oid, col = Anum_pg_class_relpartbound;
     Datum oid = ObjectIdGetDatum(child->rd_id), value;
@@ -140,17 +155,8 @@ void pgwhatif_attach(Relation child, JsonbContainer *spec)
             TupleDescAttr(child->rd_att, pos - 1)->atttypmod != a->atttypmod)
             elog(ERROR, "partition column differs from parent: %s", NameStr(a->attname));
     }
-    parsed = raw_parser(sql, RAW_PARSE_DEFAULT);
-    if (list_length(parsed) != 1 || !IsA(linitial_node(RawStmt, parsed)->stmt, CreateStmt))
-        elog(ERROR, "expected a single partition bound");
-    statement = (CreateStmt *)linitial_node(RawStmt, parsed)->stmt;
-    if (!statement->partbound || statement->partspec || statement->options ||
-        statement->tablespacename || statement->accessMethod || statement->tableElts)
-        elog(ERROR, "expected a partition bound");
-    pstate->p_sourcetext = sql;
     bound->relation = child;
-    bound->spec = transformPartitionBound(pstate, parent, statement->partbound);
-    free_parsestate(pstate);
+    bound->spec = spec;
     f->children = lappend(f->children, bound);
 
     /* Replace the variable-length bound while preserving the indexed tuple handle. */
@@ -212,36 +218,47 @@ static void validate(Relation parent, PartitionBoundSpec **specs, Relation *chil
     MemoryContextDelete(temporary);
 }
 
+static void finish_family(Family *f, bool validate_bounds)
+{
+    int n = list_length(f->children), i = 0;
+    PartitionBoundSpec **specs;
+    Relation *children;
+    ListCell *lc;
+    if (!n)
+        return;
+    specs = palloc(n * sizeof(*specs));
+    children = palloc(n * sizeof(*children));
+    foreach (lc, f->children) {
+        ChildBound *b = lfirst(lc);
+        specs[i] = b->spec;
+        children[i++] = b->relation;
+    }
+    if (validate_bounds)
+        validate(f->parent, specs, children, n);
+    f->parent->rd_partdesc = descriptor(f->parent, specs, children, n);
+    if (f->parent->rd_partdesc->boundinfo->default_index >= 0) {
+        int key = Anum_pg_partitioned_table_partrelid;
+        Datum oid = ObjectIdGetDatum(f->oid);
+        HeapTuple tup = pgwhatif_cache_find(PartitionedRelationId, &key, 1, &oid);
+        ((Form_pg_partitioned_table)GETSTRUCT(tup))->partdefid =
+            f->parent->rd_partdesc->oids[f->parent->rd_partdesc->boundinfo->default_index];
+    }
+}
+
+void pgwhatif_refresh_partitions(Oid parent)
+{
+    Family *f = hash_search(families, &parent, HASH_FIND, NULL);
+    /* DefineRelation already checked the new bound against this parent. */
+    finish_family(f, false);
+}
+
 void pgwhatif_finish_partitions(void)
 {
     HASH_SEQ_STATUS cursor;
     Family *f;
     if (!families)
         return;
-    hash_freeze(families);
     hash_seq_init(&cursor, families);
-    while ((f = hash_seq_search(&cursor)) != NULL) {
-        int n = list_length(f->children), i = 0;
-        PartitionBoundSpec **specs;
-        Relation *children;
-        ListCell *lc;
-        if (!n)
-            continue;
-        specs = palloc(n * sizeof(*specs));
-        children = palloc(n * sizeof(*children));
-        foreach (lc, f->children) {
-            ChildBound *b = lfirst(lc);
-            specs[i] = b->spec;
-            children[i++] = b->relation;
-        }
-        validate(f->parent, specs, children, n);
-        f->parent->rd_partdesc = descriptor(f->parent, specs, children, n);
-        if (f->parent->rd_partdesc->boundinfo->default_index >= 0) {
-            int key = Anum_pg_partitioned_table_partrelid;
-            Datum oid = ObjectIdGetDatum(f->oid);
-            HeapTuple tup = pgwhatif_cache_find(PartitionedRelationId, &key, 1, &oid);
-            ((Form_pg_partitioned_table)GETSTRUCT(tup))->partdefid =
-                f->parent->rd_partdesc->oids[f->parent->rd_partdesc->boundinfo->default_index];
-        }
-    }
+    while ((f = hash_seq_search(&cursor)) != NULL)
+        finish_family(f, true);
 }

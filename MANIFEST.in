@@ -5,7 +5,8 @@ recursive-include tools *.py *.c *.sh
 recursive-include web *.mjs
 recursive-exclude pgwhatif/engines *
 recursive-include include *.h
-recursive-include tests *.py *.mjs
+recursive-include tests *.py *.mjs *.c
+recursive-include tests/data *.sql *.json
 include Dockerfile.web .dockerignore
 include pgwhatif/py.typed pgwhatif/versions.json
 recursive-include scripts *.py *.sh

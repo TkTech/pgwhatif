@@ -22,9 +22,12 @@ class Column(ColumnStats):
     type: str
     _: KW_ONLY
     nullable: bool | None = None
+    not_null_name: str | None = None
+    not_null_no_inherit: bool | None = None
     inherited_stats: ColumnStats | None = None
     default_expr: str | None = None
     identity: str | None = None
+    owned_sequence: str | None = None
     generated: str | None = None
     generation_expr: str | None = None
     collation: str | None = None
@@ -32,6 +35,7 @@ class Column(ColumnStats):
 
 @dataclass(slots=True, kw_only=True)
 class _IndexSize:
+    valid: bool | None = None
     rows: float | None = None
     pages: int | None = None
     tree_height: int | None = None
@@ -44,7 +48,7 @@ class _IndexSize:
 
 @dataclass(slots=True)
 class IndexDefinition(_IndexSize):
-    """A CREATE INDEX statement for a catalog or hypothetical index."""
+    """Index DDL: CREATE INDEX or an index-backed ALTER TABLE ADD CONSTRAINT."""
 
     definition: str
     _: KW_ONLY
@@ -71,6 +75,8 @@ class Index(_IndexSize):
 class PartitionKey:
     strategy: Literal["range", "list", "hash"]
     columns: list[str]
+    _: KW_ONLY
+    definition: str | None = None
 
 
 @dataclass(slots=True)
@@ -140,6 +146,8 @@ class Relation:
     all_visible_pages: int | None = None
     catalog_tuples: float | None = None
     catalog_pages: int | None = None
+    access_method: str | None = None
+    reloptions: list[str] | None = None
     indexes: list[Index | IndexDefinition] | None = None
     partition_by: PartitionKey | None = None
     partition_parent: PartitionParent | None = None

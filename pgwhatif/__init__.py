@@ -127,7 +127,7 @@ def _request(request: dict[str, object], major: int) -> dict[str, Any]:
 
 
 def describe_index(definition: str, *, version: int = versions[-1]) -> IndexDescription:
-    """Parse one named CREATE INDEX on a schema-qualified table for the selected major."""
+    """Describe a named index or exclusion constraint on a schema-qualified table."""
     if version not in versions:
         raise ValueError(f"Unsupported PostgreSQL major {version!r}. Choose one of {versions}.")
     return IndexDescription(**_request({"describe_index": definition}, version))

@@ -1,0 +1,29 @@
+--- a/src/backend/catalog/pg_constraint.c
++++ b/src/backend/catalog/pg_constraint.c
+@@ -539,6 +539,9 @@
+ 		conname = makeObjectName(name1, name2, modlabel);
+ 
+ 		found = false;
++#ifdef PGWHATIF_STANDALONE
++		found = pgwhatif_declared_constraint(namespaceid, InvalidOid, conname);
++#endif
+ 
+ 		foreach(l, others)
+ 		{
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -14,4 +14,7 @@
+  */
+ #include "postgres.h"
++#ifdef PGWHATIF_STANDALONE
++#include "pgwhatif.h"
++#endif
+ 
+ #include "access/attmap.h"
+@@ -10535,4 +10538,6 @@
+ 	return pstrdup(buf);
+ }
+ 
++#include "table_definition.inc"
++
+ /*

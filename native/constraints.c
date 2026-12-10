@@ -1,7 +1,10 @@
 /* Build tuple descriptor expressions for the same rewrite and exclusion code
  * PostgreSQL uses on a relation opened from pg_class. */
 #include "postgres.h"
+#include "access/htup_details.h"
 #include "catalog/heap.h"
+#include "utils/syscache.h"
+#include "pgwhatif.h"
 #include "parser/parser.h"
 #include "parser/parse_clause.h"
 #include "parser/parse_relation.h"
@@ -45,19 +48,40 @@ static ParseState *relation_namespace(Relation rel)
     return state;
 }
 
+void pgwhatif_store_default(Relation rel, int attno, Node *expr)
+{
+    TupleDesc desc = rel->rd_att;
+    if (!desc->constr)
+        desc->constr = palloc0(sizeof(TupleConstr));
+    TupleConstr *con = desc->constr;
+    if (!TupleDescAttr(desc, attno - 1)->atthasdef) {
+        TupleDescAttr(desc, attno - 1)->atthasdef = true;
+        HeapTuple attr =
+            SearchSysCache2(ATTNUM, ObjectIdGetDatum(rel->rd_id), Int16GetDatum(attno));
+        ((Form_pg_attribute)GETSTRUCT(attr))->atthasdef = true;
+        ReleaseSysCache(attr);
+    }
+    for (int i = 0; i < con->num_defval; i++) {
+        if (con->defval[i].adnum == attno) {
+            con->defval[i].adbin = nodeToString(expr);
+            return;
+        }
+    }
+    size_t bytes = (con->num_defval + 1) * sizeof(AttrDefault);
+    con->defval = con->defval ? repalloc(con->defval, bytes) : palloc(bytes);
+    con->defval[con->num_defval++] = (AttrDefault){.adnum = attno, .adbin = nodeToString(expr)};
+}
+
 void pgwhatif_cook_default(Relation rel, int attno, const char *sql)
 {
     TupleDesc desc = rel->rd_att;
     Form_pg_attribute attr = TupleDescAttr(desc, attno - 1);
-    TupleConstr *con = desc->constr;
     expression_context =
         psprintf("default for %s.%s", RelationGetRelationName(rel), NameStr(attr->attname));
     ParseState *state = relation_namespace(rel);
     Node *expr = cookDefault(state, pgwhatif_raw_expression(sql), attr->atttypid, attr->atttypmod,
                              NameStr(attr->attname), attr->attgenerated);
-    if (!con->defval)
-        con->defval = palloc0(sizeof(AttrDefault) * desc->natts);
-    con->defval[con->num_defval++] = (AttrDefault){.adnum = attno, .adbin = nodeToString(expr)};
+    pgwhatif_store_default(rel, attno, expr);
     free_parsestate(state);
     expression_context = NULL;
 }
@@ -84,17 +108,32 @@ void pgwhatif_constraints(Relation rel, JsonbContainer *spec)
     }
 }
 
+void pgwhatif_store_check(Relation rel, const char *name, Node *expr, bool no_inherit)
+{
+    TupleDesc desc = rel->rd_att;
+    if (!desc->constr)
+        desc->constr = palloc0(sizeof(TupleConstr));
+    TupleConstr *con = desc->constr;
+    size_t bytes = (con->num_check + 1) * sizeof(ConstrCheck);
+    con->check = con->check ? repalloc(con->check, bytes) : palloc(bytes);
+    con->check[con->num_check++] = (ConstrCheck){
+        .ccbin = nodeToString(expr),
+        .ccname = pstrdup(name),
+        .ccvalid = true,
+        .ccnoinherit = no_inherit,
+#if PG_VERSION_NUM >= 180000
+        .ccenforced = true,
+#endif
+    };
+}
+
 void pgwhatif_cook_checks(Relation rel, JsonbContainer *spec)
 {
     List *checks = pgwhatif_items(spec, "checks");
     ListCell *lc;
     if (!checks)
         return;
-    TupleDesc desc = rel->rd_att;
-    if (!desc->constr)
-        desc->constr = palloc0(sizeof(TupleConstr));
     ParseState *state = relation_namespace(rel);
-    desc->constr->check = palloc0(sizeof(ConstrCheck) * list_length(checks));
     foreach (lc, checks) {
         JsonbContainer *check = pgwhatif_object(lfirst(lc));
         if (!pgwhatif_flag(check, "validated", true))
@@ -103,18 +142,10 @@ void pgwhatif_cook_checks(Relation rel, JsonbContainer *spec)
             psprintf("CHECK %s on %s", pgwhatif_string_field(check, "name", "check"),
                      RelationGetRelationName(rel));
         Node *raw = pgwhatif_raw_expression(pgwhatif_string_field(check, "expression", NULL));
-        Node *expr = coerce_to_boolean(state, transformExpr(state, raw, EXPR_KIND_CHECK_CONSTRAINT),
-                                       "CHECK");
-        ConstrCheck *slot = &desc->constr->check[desc->constr->num_check++];
-        assign_expr_collations(state, expr);
-        slot->ccbin = nodeToString(expr);
-        slot->ccname = pgwhatif_string_field(check, "name", "check");
-        slot->ccvalid = pgwhatif_flag(check, "validated", true);
+        Node *expr = pgwhatif_cook_check(state, raw, RelationGetRelationName(rel));
+        pgwhatif_store_check(rel, pgwhatif_string_field(check, "name", "check"), expr,
+                             pgwhatif_flag(check, "no_inherit", false));
         expression_context = NULL;
-        slot->ccnoinherit = pgwhatif_flag(check, "no_inherit", false);
-#if PG_VERSION_NUM >= 180000
-        slot->ccenforced = true;
-#endif
     }
     free_parsestate(state);
 }

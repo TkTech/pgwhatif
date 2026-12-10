@@ -1,0 +1,28 @@
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -4439,2 +4439,5 @@
+ {
++#ifdef PGWHATIF_STANDALONE
++	return; /* No other sessions or active scans share this catalog. */
++#endif
+ 	int			expected_refcnt;
+@@ -4913,3 +4916,5 @@
+ 	/* Phase 3: scan/rewrite tables as needed, and run afterStmts */
++#ifndef PGWHATIF_STANDALONE
+ 	ATRewriteTables(parsetree, &wqueue, lockmode, context);
++#endif
+ }
+@@ -5387,2 +5392,5 @@
+ 
++#ifdef PGWHATIF_STANDALONE
++	return; /* A logical schema has no heap or TOAST storage. */
++#endif
+ 	/* Check to see if a toast table must be added. */
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -1647,3 +1647,5 @@
+ 		 */
++#ifndef PGWHATIF_STANDALONE
+ 		AcceptInvalidationMessages();
++#endif
+ 

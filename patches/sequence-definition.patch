@@ -1,0 +1,11 @@
+--- a/src/backend/commands/sequence.c
++++ b/src/backend/commands/sequence.c
+@@ -171,4 +171,8 @@ DefineSequence
+ 				&need_seq_rewrite, &owned_by);
+ 
++#ifdef PGWHATIF_STANDALONE
++	/* The owning column records the sequence in the portable catalog. */
++	return InvalidObjectAddress;
++#endif
+ 	/*
+ 	 * Create relation (and fill value[] and null[] for the tuple)

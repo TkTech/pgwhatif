@@ -1,0 +1,68 @@
+--- a/src/backend/commands/indexcmds.c
++++ b/src/backend/commands/indexcmds.c
+@@ -1276,6 +1276,14 @@
+ 
+-	ObjectAddressSet(address, RelationRelationId, indexRelationId);
+-
+-	if (!OidIsValid(indexRelationId))
+-	{
++#ifdef PGWHATIF_STANDALONE
++	indexRelationId = pgwhatif_store_index(RelationGetRelid(rel), stmt, standalone_index, parentIndexId,
++										   parentConstraintId, &createdConstraintId);
++#endif
++	ObjectAddressSet(address, RelationRelationId, indexRelationId);
++
++	if (!OidIsValid(indexRelationId)
++#ifdef PGWHATIF_STANDALONE
++		|| !partitioned  /* The logical index is complete. There is no physical build. */
++#endif
++		)
++	{
+ 		/*
+@@ -1442,3 +1450,7 @@
+ 					/* this index is already partition of another one */
+-					if (has_superclass(cldidxid))
++#ifdef PGWHATIF_STANDALONE
++					if (pgwhatif_index_attached(cldidxid))
++#else
++					if (has_superclass(cldidxid))
++#endif
+ 						continue;
+@@ -1478,3 +1490,6 @@
+ 						/* Attach index to parent and we're done. */
+-						IndexSetParentIndex(cldidx, indexRelationId);
++#ifdef PGWHATIF_STANDALONE
++						pgwhatif_link_index(cldidx, indexRelationId);
++#else
++						IndexSetParentIndex(cldidx, indexRelationId);
+ 						if (createdConstraintId != InvalidOid)
+@@ -1483,4 +1498,5 @@
+ 														  childRelid);
+-
+-						if (!cldidx->rd_index->indisvalid)
++#endif
++
++						if (!cldidx->rd_index->indisvalid)
+ 							invalidate_parent = true;
+@@ -1573,3 +1589,6 @@
+ 			if (invalidate_parent)
+-			{
++			{
++#ifdef PGWHATIF_STANDALONE
++				pgwhatif_model_open(indexRelationId, false)->rd_index->indisvalid = false;
++#else
+ 				Relation	pg_index = table_open(IndexRelationId, RowExclusiveLock);
+@@ -1595,7 +1614,8 @@
+ 				CommandCounterIncrement();
+-			}
+-		}
+-
+-		/*
+-		 * Indexes on partitioned tables are not themselves built, so we're
++#endif
++			}
++			}
++
++		/*
++		 * Indexes on partitioned tables are not themselves built, so we're
+ 		 * done here.

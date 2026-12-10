@@ -1,0 +1,44 @@
+{
+  "format": 1,
+  "version": 19,
+  "relations": [
+    {
+      "name": "orders",
+      "rows": 10000,
+      "pages": 45,
+      "catalog_tuples": 10000,
+      "catalog_pages": 45,
+      "all_visible_pages": 45,
+      "columns": [
+        {
+          "name": "id",
+          "type": "integer",
+          "nullable": false,
+          "n_distinct": -1,
+          "null_frac": 0,
+          "avg_width": 4,
+          "correlation": 1
+        },
+        {
+          "name": "status",
+          "type": "integer",
+          "nullable": false,
+          "n_distinct": 2,
+          "null_frac": 0,
+          "avg_width": 4,
+          "correlation": 0.980496
+        }
+      ],
+      "indexes": [
+        {
+          "name": "orders_id",
+          "columns": [
+            "id"
+          ],
+          "pages": 30,
+          "tree_height": 1
+        }
+      ]
+    }
+  ]
+}

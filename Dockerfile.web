@@ -9,7 +9,7 @@ RUN --mount=type=cache,target=/tmp/llvm-tools \
 FROM emscripten/emsdk:7.0.0@sha256:6bd7aef93408b10bf7b36642cb7c91119b302f720b9ec2d20439f73cf07fe894 AS builder
 USER root
 COPY --from=sdk /planner-llvm/ /emsdk/upstream/bin/
-RUN apt-get update && apt-get install -y --no-install-recommends bison flex git build-essential python3-venv \
+RUN apt-get update && apt-get install -y --no-install-recommends bison flex git build-essential python3-venv valgrind \
     && rm -rf /var/lib/apt/lists/* && useradd --uid 10001 --create-home planner \
     && install -d -o planner -g planner /home/planner/src /home/planner/src/.build /home/planner/assets
 USER planner
@@ -24,7 +24,7 @@ COPY --from=wheel /test-requirements.txt /tmp/test-requirements.txt
 RUN python3 -m venv /tmp/consumer \
     && /tmp/consumer/bin/pip install --no-deps --no-index /home/planner/wheels/*.whl \
     && /tmp/consumer/bin/pip install --require-hashes -r /tmp/test-requirements.txt \
-    && /tmp/consumer/bin/python -I -m pytest tests/test_planner.py tests/test_apply.py tests/test_schema_fidelity.py --web-dir /home/planner/assets
+    && /tmp/consumer/bin/python -I -m pytest tests/test_planner.py tests/test_apply.py tests/test_schema_fidelity.py --web-dir /home/planner/assets --memcheck
 
 FROM scratch
 COPY --from=builder /home/planner/assets/ /

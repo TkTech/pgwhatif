@@ -138,14 +138,38 @@ static Node *single_statement(const char *sql)
     return linitial_node(RawStmt, tree)->stmt;
 }
 
+Constraint *pgwhatif_index_constraint(AlterTableStmt *alter)
+{
+    if (alter->objtype != OBJECT_TABLE || alter->missing_ok || list_length(alter->cmds) != 1)
+        elog(ERROR, "expected one ALTER TABLE ADD constraint");
+    AlterTableCmd *cmd = linitial_node(AlterTableCmd, alter->cmds);
+    if (cmd->subtype != AT_AddConstraint || !IsA(cmd->def, Constraint))
+        elog(ERROR, "expected an index-backed constraint");
+    Constraint *c = (Constraint *)cmd->def;
+    if ((c->contype != CONSTR_EXCLUSION && c->contype != CONSTR_PRIMARY &&
+         c->contype != CONSTR_UNIQUE) ||
+        c->indexname || c->indexspace
+#if PG_VERSION_NUM >= 180000
+        || c->without_overlaps
+#endif
+    )
+        elog(ERROR, "unsupported ALTER TABLE constraint");
+    return c;
+}
+
 IndexStmt *pgwhatif_index_statement(const char *sql)
 {
     Node *raw = single_statement(sql);
     IndexStmt *stmt;
-    if (!IsA(raw, IndexStmt))
-        elog(ERROR, "expected one CREATE INDEX statement");
-    stmt = (IndexStmt *)raw;
-    if (!stmt->idxname || !stmt->relation->schemaname || stmt->relation->catalogname)
+    if (IsA(raw, AlterTableStmt)) {
+        AlterTableStmt *alter = (AlterTableStmt *)raw;
+        Constraint *c = pgwhatif_index_constraint(alter);
+        stmt = pgwhatif_constraint_index(alter->relation, c, sql);
+    } else if (IsA(raw, IndexStmt))
+        stmt = (IndexStmt *)raw;
+    else
+        elog(ERROR, "expected CREATE INDEX or ALTER TABLE ADD with an index-backed constraint");
+    if (!stmt->relation->schemaname || stmt->relation->catalogname)
         elog(ERROR, "provide an index name and a schema-qualified table");
     if (stmt->concurrent || stmt->tableSpace)
         elog(ERROR, "omit CONCURRENTLY and physical tablespaces for a private catalog index");
@@ -185,10 +209,11 @@ void pgwhatif_snapshot_indexes(JsonbContainer *table)
             sql = definition.data;
         }
         stmt = pgwhatif_index_statement(sql);
-        if (strcmp(stmt->relation->schemaname, schema) || strcmp(stmt->relation->relname, name) ||
+        if (!stmt->idxname || strcmp(stmt->relation->schemaname, schema) ||
+            strcmp(stmt->relation->relname, name) ||
             strcmp(pgwhatif_string_field(spec, "name", stmt->idxname), stmt->idxname))
             elog(ERROR, "index definition must name its snapshot table and index");
-        pgwhatif_snapshot_index(stmt, spec, sql, false);
+        pgwhatif_snapshot_index(stmt, spec, sql);
     }
 }
 
@@ -460,7 +485,7 @@ void pgwhatif_load_snapshot(JsonbContainer *snap)
                 pgwhatif_attach(pgwhatif_snapshot_lookup(spec, "schema", "name"),
                                 pgwhatif_object(pgwhatif_field(spec, "partition_parent")));
             if (pgwhatif_items(spec, "foreign_keys"))
-                pgwhatif_foreign_keys(spec, false);
+                pgwhatif_foreign_keys(spec);
         }
         pgwhatif_finish_partitions();
         pgwhatif_settings(snap);
@@ -508,6 +533,8 @@ static char *plan_request(const char *input)
         StringInfoData out;
         initStringInfo(&out);
         appendStringInfoString(&out, "{\"name\":");
+        if (!idx->idxname)
+            elog(ERROR, "provide an index name");
         escape_json(&out, idx->idxname);
         appendStringInfoString(&out, ",\"schema\":");
         escape_json(&out, idx->relation->schemaname);

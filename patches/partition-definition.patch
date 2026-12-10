@@ -1,0 +1,21 @@
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -873,4 +873,9 @@
+ 					  ShareUpdateExclusiveLock);
+ 
++#ifdef PGWHATIF_STANDALONE
++	/* Each request owns its private catalog and has no concurrent users. */
++	parentLockmode = NoLock;
++#endif
++
+ 	/* Determine the list of OIDs of the parents. */
+ 	inheritOids = NIL;
+@@ -2860,3 +2867,7 @@
+ 			 */
+-			if (attribute->atthasdef)
++			if (attribute->atthasdef
++#ifdef PGWHATIF_STANDALONE
++				&& !pgwhatif_deferred_default(relation, parent_attno)
++#endif
++				)
+ 			{

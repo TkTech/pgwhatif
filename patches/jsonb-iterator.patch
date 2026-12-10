@@ -1,0 +1,8 @@
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -587,3 +587,4 @@ pushJsonbValue
+-	JsonbValue	v;
++	/* Optimized code may inspect rawScalar before testing the iterator token. */
++	JsonbValue	v = {0};
+ 	JsonbIteratorToken tok;
+ 	int			i;

@@ -1,0 +1,13 @@
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -10325,3 +10325,10 @@
+ 		ffeqoperators[i] = ffeqop;
+ 	}
++#ifdef PGWHATIF_STANDALONE
++	/* The portable catalog needs the resolved keys, operators and supporting
++	 * index. There are no rows to validate or triggers to install. */
++	pgwhatif_resolved_fk(rel, pkrel, numfks, fkattnum, pkattnum, pfeqoperators);
++	ObjectAddressSet(address, RelationRelationId, indexOid);
++	return address;
++#endif
+ 

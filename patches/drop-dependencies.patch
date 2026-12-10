@@ -1,0 +1,44 @@
+--- a/src/backend/catalog/dependency.c
++++ b/src/backend/catalog/dependency.c
+@@ -15,2 +15,5 @@
+ #include "postgres.h"
++#ifdef PGWHATIF_STANDALONE
++#include "pgwhatif.h"
++#endif
+ 
+@@ -1247,2 +1250,6 @@
+ {
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_delete_object(object);
++	return;
++#endif
+ 	ScanKeyData key[3];
+@@ -1497,2 +1504,5 @@
+ {
++#ifdef PGWHATIF_STANDALONE
++	return; /* The request owns its catalog. */
++#endif
+ 	if (object->classId == RelationRelationId)
+@@ -1529,2 +1539,5 @@
+ {
++#ifdef PGWHATIF_STANDALONE
++	return;
++#endif
+ 	if (object->classId == RelationRelationId)
+--- a/src/backend/access/index/genam.c
++++ b/src/backend/access/index/genam.c
+@@ -574,2 +574,5 @@
+ {
++#ifdef PGWHATIF_STANDALONE
++	return true; /* The scanned catalog remains visible throughout this request. */
++#endif
+ 	Snapshot	freshsnap;
+--- a/src/backend/commands/event_trigger.c
++++ b/src/backend/commands/event_trigger.c
+@@ -1337,3 +1337,6 @@
+ trackDroppedObjectsNeeded(void)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return false; /* Private catalogs have no event trigger subscribers. */
++#endif
+ 	/*

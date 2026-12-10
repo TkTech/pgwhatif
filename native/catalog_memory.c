@@ -1,5 +1,6 @@
 /* Immutable planner metadata, built with the corresponding release's tuple layout. */
 #include "postgres.h"
+#include "pgwhatif.h"
 #include "catalog_memory.h"
 #include "catalog/pg_type_d.h"
 #include "catalog/pg_namespace_d.h"
@@ -318,6 +319,12 @@ HeapTuple pgwhatif_catalog_insert(Oid oid, Datum *values, bool *nulls)
 
 HeapTuple pgwhatif_catalog_fixed(Oid oid, int natts, const void *data, size_t length)
 {
+    return pgwhatif_catalog_fixed_option(oid, natts, data, length, 0, 0);
+}
+
+HeapTuple pgwhatif_catalog_fixed_option(Oid oid, int natts, const void *data, size_t length,
+                                        int column, Datum value)
+{
     size_t header = MAXALIGN(SizeofHeapTupleHeader);
     HeapTuple tuple = palloc0(HEAPTUPLESIZE + header + length);
     tuple->t_len = header + length;
@@ -325,6 +332,11 @@ HeapTuple pgwhatif_catalog_fixed(Oid oid, int natts, const void *data, size_t le
     tuple->t_data->t_hoff = header;
     HeapTupleHeaderSetNatts(tuple->t_data, natts);
     memcpy(GETSTRUCT(tuple), data, length);
+    if (value) {
+        bool isnull = false;
+        tuple = heap_modify_tuple_by_cols(tuple, pgwhatif_catalog_desc(oid), 1, &column, &value,
+                                          &isnull);
+    }
     return add_tuple(oid, tuple);
 }
 
@@ -386,4 +398,9 @@ bool pgwhatif_c_collation(Oid oid)
         return true;
     name = get_collation_name(oid);
     return name && strcmp(name, "POSIX") == 0;
+}
+
+void pgwhatif_store_tuple(Oid catalog, HeapTuple tuple)
+{
+    add_tuple(catalog, heap_copytuple(tuple));
 }

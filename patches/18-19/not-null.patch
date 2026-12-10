@@ -1,0 +1,48 @@
+--- a/src/backend/catalog/heap.c
++++ b/src/backend/catalog/heap.c
+@@ -2658,4 +2658,13 @@
+ }
+ 
++#ifdef PGWHATIF_STANDALONE
++/* Restore a captured NOT NULL constraint into pg_constraint. */
++void
++pgwhatif_store_not_null(Relation rel, AttrNumber attnum, const char *name, bool noinherit)
++{
++	StoreRelNotNull(rel, name, attnum, true, true, 0, noinherit);
++}
++#endif
++
+ /*
+  * Store defaults and CHECK constraints (passed as a list of CookedConstraint).
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -8441,4 +8441,8 @@
+ set_attnotnull(List **wqueue, Relation rel, AttrNumber attnum,
+ 			   bool queue_validation)
+ {
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_set_not_null(rel, attnum);
++	return;
++#endif
+ 	Form_pg_attribute attr;
+--- a/src/backend/catalog/pg_constraint.c
++++ b/src/backend/catalog/pg_constraint.c
+@@ -812,6 +812,18 @@ AdjustNotNullInheritance
+ 		}
+ 
+ 		if (changed)
++#ifdef PGWHATIF_STANDALONE
++		{
++			/* findNotNullConstraintAttnum returned a copy. Publish the two
++			 * changed fields to the request's indexed constraint tuple. */
++			HeapTuple row = SearchSysCache1(CONSTROID, ObjectIdGetDatum(conform->oid));
++			Form_pg_constraint stored = (Form_pg_constraint) GETSTRUCT(row);
++			stored->coninhcount = conform->coninhcount;
++			stored->conislocal = conform->conislocal;
++			ReleaseSysCache(row);
++		}
++#else
+ 			CatalogTupleUpdate(pg_constraint, &tup->t_self, tup);
++#endif
+ 
+ 		table_close(pg_constraint, RowExclusiveLock);

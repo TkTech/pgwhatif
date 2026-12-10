@@ -20,6 +20,8 @@ extern CatCList *pgwhatif_cache_list(Oid oid, const int *columns, int nkeys, con
 extern void pgwhatif_overlay_reset(void);
 extern HeapTuple pgwhatif_catalog_insert(Oid oid, Datum *values, bool *nulls);
 extern HeapTuple pgwhatif_catalog_fixed(Oid oid, int natts, const void *data, size_t length);
+extern HeapTuple pgwhatif_catalog_fixed_option(Oid oid, int natts, const void *data, size_t length,
+                                               int column, Datum value);
 extern uint32 pgwhatif_cache_hash(Oid oid, const int *columns, int nkeys, const Datum *keys);
 extern Relation pgwhatif_model_open(Oid oid, bool missing_ok);
 extern bool pgwhatif_has_catalog(Oid oid);

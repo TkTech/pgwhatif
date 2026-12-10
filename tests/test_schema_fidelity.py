@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 
 import pytest
-from reference_db import CAPTURE, run_stock, stock_fields, stock_server
+from reference_db import CAPTURE, stock_plan, stock_server
 
 from pgwhatif import PlanError
 
@@ -265,37 +265,28 @@ def create_sql(schema):
     return schema if "CREATE TABLE" in schema else f"CREATE TABLE probe ({schema});"
 
 
-@pytest.fixture(scope="module")
-def reference_schemas(release, major):
-    supported = [case for case in CASES if major >= case.minimum_version]
-    commands = []
-    for case in supported:
-        explain = f"EXPLAIN (VERBOSE, FORMAT JSON) {case.sql}"
-        commands.extend(["BEGIN;", create_sql(case.plain), explain + ";", "ROLLBACK;"])
-        if case.stock_rejects:
-            # Only the expected generated_always SQLSTATE counts as stock refusing.
-            command = f"""DO $$
-                BEGIN
-                    BEGIN
-                        EXECUTE '{explain}';
-                    EXCEPTION WHEN SQLSTATE '428C9' THEN RETURN;
-                    END;
-                    RAISE EXCEPTION 'Expected SQLSTATE 428C9 for {case.name}';
-                END $$;"""
-        else:
-            command = explain + ";"
-        commands.extend(["BEGIN;", create_sql(case.schema), command, "ROLLBACK;"])
-    plans = iter(doc[0]["Plan"] for doc in stock_fields(run_stock(release, commands), "QUERY PLAN"))
-    results = {c.name: (next(plans), None if c.stock_rejects else next(plans)) for c in supported}
-    assert next(plans, None) is None
-    return results
-
-
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
-def test_schema_semantics(case, major, check, reference_schemas):
+def test_schema_semantics(case, major, check, server):
     if major < case.minimum_version:
         pytest.skip(f"PostgreSQL introduced this syntax in {case.minimum_version}")
-    plain, rich = reference_schemas[case.name]
+
+    def explain(schema):
+        # Each psql connection rolls back its own temporary schema, including on error.
+        return json.loads(
+            server(
+                r"\set VERBOSITY verbose"
+                + "\n"
+                + f"BEGIN; {create_sql(schema)} EXPLAIN (VERBOSE, FORMAT JSON) {case.sql}; ROLLBACK;"
+            )
+        )[0]["Plan"]
+
+    plain = explain(case.plain)
+    if case.stock_rejects:
+        with pytest.raises(AssertionError, match="428C9"):
+            explain(case.schema)
+        rich = None
+    else:
+        rich = explain(case.schema)
     assert (rich != plain) is case.affects_plan, "Stock control did not isolate the schema feature"
     if case.refusal:
         with pytest.raises(PlanError, match="(?i)" + case.refusal):
@@ -370,6 +361,7 @@ def test_collation_index_path(server, check, column_collation):
     collate = 'COLLATE "C"' if column_collation else ""
     server(
         f"""
+        CREATE EXTENSION pageinspect;
         CREATE TABLE words (k text {collate});
         INSERT INTO words SELECT i::text FROM generate_series(1, 10000) AS i;
         CREATE INDEX sort_words ON words(k);
@@ -379,16 +371,6 @@ def test_collation_index_path(server, check, column_collation):
     )
     rows = map(json.loads, server(CAPTURE, database=database).splitlines())
     row = next(row for row in rows if row["name"] == "words")
-    ddl, pages = json.loads(
-        server(
-            """
-        SELECT json_build_array(pg_get_indexdef('sort_words'::regclass),
-               pg_relation_size('sort_words') / current_setting('block_size')::integer)
-    """,
-            database=database,
-        )
-    )
-    row["indexes"] = [{"name": "sort_words", "definition": ddl, "pages": pages}]
     snapshot = {"relations": [row], "settings": {"enable_seqscan": "off"}}
     if column_collation:
         row["columns"][0]["collation"] = "C"
@@ -396,9 +378,7 @@ def test_collation_index_path(server, check, column_collation):
     else:
         snapshot["database_collation"] = locale
         sql = "SELECT k FROM words WHERE k LIKE '123%'"
-    stock = json.loads(
-        server("SET enable_seqscan=off; EXPLAIN (VERBOSE, FORMAT JSON) " + sql, database=database)
-    )[0]["Plan"]
+    stock = stock_plan(server, sql, settings=snapshot["settings"], database=database)
     scan = stock["Plans"][0] if column_collation else stock
     assert scan["Node Type"] == "Index Only Scan" and scan["Index Name"] == "sort_words"
     assert "Index Cond" not in scan
@@ -412,3 +392,451 @@ def test_collation_index_path(server, check, column_collation):
     # Costs also reflect omitted histogram data. Check the access path and bounds.
     for key in ("Node Type", "Index Name", "Index Cond"):
         assert actual_scan.get(key) == scan.get(key)
+
+
+INDEX_SCAN_SETTINGS = {"enable_seqscan": "off", "enable_bitmapscan": "off"}
+
+
+def test_exclusion_constraint(server, apply, check):
+    ddl = """
+        CREATE TABLE public.bookings (
+            slot int4range, active boolean,
+            CONSTRAINT no_overlap EXCLUDE USING gist ((coalesce(slot, 'empty'::int4range)) WITH &&) INCLUDE (active)
+                WHERE (active) DEFERRABLE INITIALLY DEFERRED
+        )
+    """
+    server(ddl)
+    snapshot = apply({"settings": INDEX_SCAN_SETTINGS}, ddl)
+    select = "SELECT slot FROM bookings WHERE active AND coalesce(slot, 'empty'::int4range) && '[4,8)'::int4range"
+    insert = "INSERT INTO bookings VALUES ('[2,5)', true) ON CONFLICT ON CONSTRAINT no_overlap"
+    for sql, fields in [
+        (select, ["Node Type", "Index Name", "Index Cond"]),
+        (
+            insert + " DO NOTHING",
+            ["Node Type", "Conflict Resolution", "Conflict Arbiter Indexes"],
+        ),
+    ]:
+        stock = stock_plan(server, sql, settings=INDEX_SCAN_SETTINGS)
+        actual = check(sql, snapshot)["explain"][0]["Plan"]
+        assert {k: actual[k] for k in fields} == {k: stock[k] for k in fields}
+    update = insert + " DO UPDATE SET active = false"
+    reason = "ON CONFLICT DO UPDATE not supported with exclusion constraints"
+    with pytest.raises(AssertionError, match=reason):
+        server("EXPLAIN " + update)
+    with pytest.raises(PlanError, match=reason):
+        check(update, snapshot)
+    with pytest.raises(PlanError, match="constraint"):
+        apply(snapshot, "DROP INDEX public.no_overlap")
+
+
+def test_partition_exclusion(server, major, apply, check):
+    tables = """
+        CREATE TABLE public.slots (k int) PARTITION BY LIST(k);
+        CREATE TABLE public.slots_one PARTITION OF public.slots FOR VALUES IN (1)
+    """
+    constraint = "ALTER TABLE public.slots ADD CONSTRAINT slots_excl EXCLUDE USING btree (k WITH =)"
+    server(tables)
+    base = apply({"settings": INDEX_SCAN_SETTINGS}, tables)
+    if major < 17:
+        with pytest.raises(AssertionError, match="exclusion constraints are not supported"):
+            server(constraint)
+        with pytest.raises(PlanError, match="exclusion constraints are not supported"):
+            apply(base, constraint)
+        return
+    server(constraint)
+    snapshot = apply(base, constraint)
+    sql = "SELECT * FROM slots WHERE k = 1"
+    stock = stock_plan(server, sql, settings=INDEX_SCAN_SETTINGS)
+    actual = check(sql, snapshot)["explain"][0]["Plan"]
+    assert actual["Index Name"] == stock["Index Name"]
+
+
+def test_exclusion_range_constants(server, apply, check):
+    ddl = """
+        CREATE TABLE public.availability (
+            days datemultirange, ids int8range,
+            EXCLUDE USING gist (days WITH &&), EXCLUDE USING gist (ids WITH &&)
+        )
+    """
+    server(ddl)
+    snapshot = apply({"settings": INDEX_SCAN_SETTINGS}, ddl)
+    for predicate in (
+        "days && datemultirange(daterange(date '2025-01-01', date '2025-01-08'))",
+        "ids && '(1,5]'::int8range",
+    ):
+        sql = "SELECT * FROM availability WHERE " + predicate
+        stock = stock_plan(server, sql, settings=INDEX_SCAN_SETTINGS)
+        actual = check(sql, snapshot)["explain"][0]["Plan"]
+        assert actual["Index Name"] == stock["Index Name"]
+        assert actual["Index Cond"] == stock["Index Cond"]
+
+
+def test_unnamed_index_round_trip(server, apply, check):
+    ddl = """
+        CREATE TABLE public.ranges (k int4range, active boolean);
+        ALTER TABLE public.ranges ADD EXCLUDE USING gist (
+            (coalesce(k, 'empty'::int4range)) WITH &&
+        ) INCLUDE (active) WITH (fillfactor = 70) WHERE (active)
+    """
+    server(ddl)
+    snapshot = apply({}, ddl)
+    name = server("SELECT conname FROM pg_constraint WHERE conrelid = 'ranges'::regclass")
+    definition = server(
+        f"SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = '{name}'"
+    )
+    (index,) = snapshot["relations"][0]["indexes"]
+    assert index["name"] == name
+    assert index["definition"] == f"ALTER TABLE public.ranges ADD CONSTRAINT {name} {definition}"
+    sql = f"INSERT INTO ranges VALUES ('[1,4)', true) ON CONFLICT ON CONSTRAINT {name} DO NOTHING"
+    stock = stock_plan(server, sql)
+    assert (
+        check(sql, snapshot)["explain"][0]["Plan"]["Conflict Arbiter Indexes"]
+        == stock["Conflict Arbiter Indexes"]
+    )
+
+
+def test_partition_index_definition(server, apply, check):
+    ddl = """
+        CREATE TABLE public.sales (k int, qty int) PARTITION BY LIST(k);
+        CREATE TABLE public.sale PARTITION OF public.sales FOR VALUES IN (1);
+        CREATE INDEX ON public.sales(qty DESC) WITH (fillfactor=80) WHERE sales.qty > 0 AND sales.k < 5
+    """
+    server(ddl)
+    snapshot = apply({"settings": INDEX_SCAN_SETTINGS}, ddl)
+    (index,) = snapshot["relations"][1]["indexes"]
+    assert index["definition"] == server(
+        f"SELECT pg_get_indexdef('public.{index['name']}'::regclass)"
+    )
+    sql = "SELECT qty FROM sales WHERE k=1 AND qty > 0 ORDER BY qty DESC"
+    stock = stock_plan(server, sql, settings=INDEX_SCAN_SETTINGS)
+    assert check(sql, snapshot)["explain"][0]["Plan"]["Index Name"] == stock["Index Name"]
+
+
+def test_exclusion_constraint_identity(server, apply):
+    ddl = "CREATE TABLE public.named (k int CONSTRAINT named_k_excl CHECK (k > 0))"
+    server(ddl)
+    base = apply({}, ddl)
+    conflict = "ALTER TABLE public.named ADD CONSTRAINT named_k_excl EXCLUDE USING btree (k WITH =)"
+    with pytest.raises(AssertionError, match='constraint "named_k_excl".*already exists'):
+        server(conflict)
+    with pytest.raises(PlanError, match='constraint "named_k_excl".*already exists'):
+        apply(base, conflict)
+    automatic = "ALTER TABLE public.named ADD EXCLUDE USING btree (k WITH =)"
+    server(automatic)
+    name = server(
+        "SELECT conname FROM pg_constraint WHERE conrelid='named'::regclass AND contype='x'"
+    )
+    (index,) = apply(base, automatic)["relations"][0]["indexes"]
+    assert index["name"] == name
+
+
+def test_partition_exclusion_arbiter(server, major, apply, check):
+    if major < 17:
+        pytest.skip("partitioned exclusion constraints require PostgreSQL 17")
+    ddl = """
+        CREATE TABLE public.arbiter_ranges (k int4range) PARTITION BY LIST(k);
+        CREATE TABLE public.arbiter_ranges_child PARTITION OF public.arbiter_ranges DEFAULT
+    """
+    server(ddl)
+    snapshot = apply({}, ddl)
+    bad = "ALTER TABLE public.arbiter_ranges ADD EXCLUDE USING gist (k WITH &&, k WITH =)"
+    with pytest.raises(AssertionError, match="non-equal operator"):
+        server(bad)
+    with pytest.raises(PlanError, match="non-equal operator"):
+        apply(snapshot, bad)
+    only = "ALTER TABLE ONLY public.arbiter_ranges ADD CONSTRAINT avail_excl EXCLUDE USING btree (k WITH =)"
+    server(only)
+    snapshot = apply(snapshot, only)
+    assert snapshot["relations"][0]["indexes"][0]["valid"] is False
+    sql = (
+        "INSERT INTO arbiter_ranges DEFAULT VALUES ON CONFLICT ON CONSTRAINT avail_excl DO NOTHING"
+    )
+    with pytest.raises(AssertionError, match="no unique or exclusion constraint"):
+        server("EXPLAIN " + sql)
+    with pytest.raises(PlanError, match="no unique or exclusion constraint"):
+        check(sql, snapshot)
+
+
+def test_index_opclass_options_round_trip(server, apply, check):
+    ddl = """
+        CREATE TABLE public.docs (terms tsvector, seq integer);
+        CREATE INDEX ON public.docs USING gist (terms tsvector_ops(siglen=256));
+        CREATE INDEX ON public.docs USING brin (seq int4_bloom_ops(false_positive_rate=0.03))
+    """
+    server(ddl)
+    snapshot = apply({}, ddl)
+    for index in snapshot["relations"][0]["indexes"]:
+        assert index["definition"] == server(
+            f"SELECT pg_get_indexdef('public.{index['name']}'::regclass)"
+        )
+    check("SELECT * FROM docs WHERE seq = 1", snapshot)
+
+
+def test_attaching_invalid_index_invalidates_parent(server, apply):
+    tables = """
+        CREATE TABLE public.samples (k int) PARTITION BY LIST(k);
+        CREATE TABLE public.sample PARTITION OF public.samples FOR VALUES IN (1)
+    """
+    server(tables + "; INSERT INTO samples VALUES (1), (1)")
+    with pytest.raises(AssertionError, match="could not create unique index"):
+        server("CREATE UNIQUE INDEX CONCURRENTLY sample_key ON public.sample(k)")
+    # Capture the definition and validity of the index left by the failed build.
+    definition = server("SELECT pg_get_indexdef('sample_key'::regclass)")
+    valid = server("SELECT indisvalid FROM pg_index WHERE indexrelid='sample_key'::regclass") == "t"
+    base = apply({}, tables)
+    parent, leaf = base["relations"]
+    captured = {
+        **base,
+        "relations": [parent, {**leaf, "indexes": [{"definition": definition, "valid": valid}]}],
+    }
+    ddl = "CREATE UNIQUE INDEX samples_key ON public.samples(k)"
+    server(ddl)
+    result = apply(captured, ddl)
+    expected = (
+        server("SELECT indisvalid FROM pg_index WHERE indexrelid='samples_key'::regclass") == "t"
+    )
+    assert result["relations"][0]["indexes"][0]["valid"] == expected
+    assert result["relations"][1]["indexes"][0]["parent_index"] == "samples_key"
+
+
+def test_generated_constraint_names_survive_edits(server, apply):
+    ddl = """
+        CREATE TABLE public.grouping (id integer PRIMARY KEY);
+        CREATE TABLE public.members (
+            member_id int REFERENCES public.grouping(id),
+            qty int CHECK (qty > 0 AND qty < 200), CHECK (qty <> member_id)
+        )
+    """
+    server(ddl)
+    snapshot = apply({}, ddl)
+    names = server(
+        "SELECT conname FROM pg_constraint WHERE conrelid='members'::regclass AND contype IN ('c', 'f') ORDER BY 1"
+    ).splitlines()
+    member = snapshot["relations"][1]
+    assert sorted(c["name"] for c in member["checks"] + member["foreign_keys"]) == names
+    for name in names:
+        collide = (
+            f"ALTER TABLE public.members ADD CONSTRAINT {name} EXCLUDE USING btree (qty WITH =)"
+        )
+        with pytest.raises(AssertionError, match="already exists"):
+            server(collide)
+        with pytest.raises(PlanError, match="already exists"):
+            apply(snapshot, collide)
+
+
+def test_inline_keys_follow_postgres_expansion(server, apply, check, major):
+    nulls = "NULLS NOT DISTINCT" if major >= 15 else ""
+    ddl = f"""
+        CREATE TABLE public.inline_keys (
+            id int PRIMARY KEY UNIQUE,
+            label text COLLATE pg_catalog."C",
+            payload integer,
+            UNIQUE {nulls} (label) INCLUDE (payload) DEFERRABLE INITIALLY DEFERRED
+        )
+    """
+    server(ddl)
+    snapshot = apply({}, ddl)
+    indexes = snapshot["relations"][0]["indexes"]
+    expected = server(
+        "SELECT 'ALTER TABLE public.inline_keys ADD CONSTRAINT ' || conname || ' ' || "
+        "pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE conrelid='inline_keys'::regclass AND contype IN ('p','u') ORDER BY conname"
+    ).splitlines()
+    assert [idx["definition"] for idx in sorted(indexes, key=lambda idx: idx["name"])] == expected
+    assert sorted(idx["columns"] for idx in indexes) == [["id"], ["label"]]
+    sql = "INSERT INTO inline_keys(id) VALUES(1) ON CONFLICT (id) DO NOTHING"
+    stock = stock_plan(server, sql)
+    replay = check(sql, snapshot)["explain"][0]["Plan"]
+    assert replay["Conflict Arbiter Indexes"] == stock["Conflict Arbiter Indexes"]
+
+
+@pytest.mark.parametrize(
+    "declaration,reason", [("k SETOF integer", "SETOF"), ("k void", "pseudo-type")]
+)
+def test_invalid_column_declarations(server, apply, declaration, reason):
+    ddl = f"CREATE TABLE public.invalid_column ({declaration})"
+    with pytest.raises(AssertionError, match=reason):
+        server(ddl)
+    with pytest.raises(PlanError, match=reason):
+        apply({}, ddl)
+
+
+def test_table_options_control_parallel_scans(server, apply, check):
+    settings = {
+        "max_parallel_workers_per_gather": "4",
+        "min_parallel_table_scan_size": "0",
+        "parallel_setup_cost": "0",
+        "parallel_tuple_cost": "0",
+    }
+    for workers in (0, 2):
+        name = f"work_{workers}"
+        ddl = f"CREATE TABLE {name}(id integer) USING heap WITH (parallel_workers={workers}, fillfactor=80)"
+        server(ddl)
+        server(f"INSERT INTO {name} SELECT generate_series(1, 10000); ANALYZE {name}")
+        options, rows, pages = json.loads(
+            server(
+                f"SELECT json_build_array(reloptions, reltuples, relpages) FROM pg_class WHERE oid='{name}'::regclass"
+            )
+        )
+        scenario = apply({"settings": settings}, ddl)
+        (table,) = scenario["relations"]
+        assert table["access_method"] == "heap"
+        assert table["reloptions"] == options
+        sized = {**scenario, "relations": [{**table, "rows": rows, "pages": pages}]}
+        sql = f"SELECT * FROM {name}"
+        stock = stock_plan(server, sql, settings=settings)
+        replay = check(sql, sized)["explain"][0]["Plan"]
+        assert replay["Node Type"] == stock["Node Type"] == ("Gather" if workers else "Seq Scan")
+        assert replay.get("Workers Planned", 0) == stock.get("Workers Planned", 0) == workers
+    invalid = "CREATE TABLE bad_options (id int) WITH (parallel_workers=-2)"
+    with pytest.raises(AssertionError, match="out of bounds"):
+        server(invalid)
+    with pytest.raises(PlanError, match="out of bounds"):
+        apply({}, invalid)
+    invalid_table = {
+        "name": "bad_options",
+        "columns": [{"name": "id", "type": "int"}],
+        "reloptions": ["parallel_workers=-2"],
+    }
+    with pytest.raises(PlanError, match="out of bounds"):
+        check("SELECT * FROM bad_options", {"relations": [invalid_table]})
+
+
+def test_partitioned_access_method(server, apply, major):
+    ddl = "CREATE TABLE method_root (id int) PARTITION BY RANGE (id) USING heap"
+    if major < 17:
+        with pytest.raises(AssertionError, match="access method"):
+            server(ddl)
+        with pytest.raises(PlanError, match="access method"):
+            apply({}, ddl)
+    else:
+        server(ddl)
+        expected = server(
+            "SELECT amname FROM pg_class JOIN pg_am ON pg_am.oid = relam "
+            "WHERE pg_class.oid='method_root'::regclass"
+        )
+        assert apply({}, ddl)["relations"][0]["access_method"] == expected
+
+
+def test_partition_creation_uses_versioned_inheritance(server, apply):
+    ddl = """
+        CREATE TABLE public.identity_root (
+            k int GENERATED ALWAYS AS IDENTITY,
+            v int DEFAULT 3 CHECK (v > 0),
+            doubled int GENERATED ALWAYS AS (v * 2) STORED,
+            PRIMARY KEY (k)
+        ) PARTITION BY RANGE (k);
+        CREATE TABLE public.identity_leaf PARTITION OF public.identity_root
+            (CONSTRAINT identity_root_v_check CHECK (v > 0)) FOR VALUES FROM (0) TO (10) WITH (parallel_workers=1)
+    """
+    server(ddl)
+    root, leaf = apply({}, ddl)["relations"]
+    assert root["columns"][0]["identity"] == "always"
+    identity = server(
+        "SELECT attidentity FROM pg_attribute "
+        "WHERE attrelid='identity_leaf'::regclass AND attname='k'"
+    )
+    assert leaf["columns"][0].get("identity") == {"a": "always"}.get(identity)
+    assert leaf["indexes"][0]["parent_index"] == root["indexes"][0]["name"]
+    assert leaf["checks"][0]["name"] == server(
+        "SELECT conname FROM pg_constraint WHERE conrelid='identity_leaf'::regclass AND contype='c'"
+    )
+    assert leaf["reloptions"] == ["parallel_workers=1"]
+
+
+def test_like_and_implicit_fk_use_resolved_catalog(server, apply, check):
+    ddl = """
+        CREATE TABLE public.original (k int PRIMARY KEY, v int DEFAULT 3 CHECK (v > 0));
+        CREATE TABLE public.duplicate (
+            prefix bigint, LIKE public.original INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES
+        );
+        CREATE TABLE public.referencing (k smallint REFERENCES public.duplicate)
+    """
+    server(ddl)
+    snapshot = apply({}, ddl)
+    original, duplicate, referencing = snapshot["relations"]
+    assert duplicate["indexes"][0]["name"] != original["indexes"][0]["name"]
+    fk = referencing["foreign_keys"][0]
+    assert fk["ref_index"] == server(
+        "SELECT conindid::regclass::text FROM pg_constraint WHERE conrelid='referencing'::regclass"
+    )
+    assert fk["ref_columns"] == ["k"]
+    sql = "INSERT INTO duplicate(k) VALUES(1)"
+    assert (
+        check(sql, snapshot)["explain"][0]["Plan"]["Plans"][0]["Output"]
+        == stock_plan(server, sql)["Plans"][0]["Output"]
+    )
+
+
+def test_partition_expression_survives_snapshot_round_trip(server, apply, check):
+    ddl = """
+        CREATE TABLE public.labels (v text) PARTITION BY LIST (lower(v) COLLATE "C");
+        CREATE TABLE public.labels_a PARTITION OF public.labels FOR VALUES IN ('a');
+        CREATE TABLE public.labels_rest PARTITION OF public.labels DEFAULT
+    """
+    server(ddl)
+    snapshot = apply({}, ddl)
+    assert snapshot["relations"][0]["partition_by"]["definition"] == server(
+        "SELECT pg_get_partkeydef('labels'::regclass)"
+    )
+    sql = """SELECT v FROM labels WHERE lower(v) COLLATE "C" = 'a'"""
+    expected = stock_plan(server, sql)
+    assert check(sql, snapshot)["explain"][0]["Plan"]["Relation Name"] == expected["Relation Name"]
+
+
+def test_alter_primary_key_sets_nullability(server, apply):
+    ddl = "CREATE TABLE public.nullable_key(k int); ALTER TABLE public.nullable_key ADD PRIMARY KEY(k)"
+    server(ddl)
+    table = apply({}, ddl)["relations"][0]
+    assert table["columns"][0]["nullable"] is False
+    assert table["indexes"][0]["name"] == server(
+        "SELECT conname FROM pg_constraint WHERE conrelid='nullable_key'::regclass AND contype='p'"
+    )
+
+
+def test_implicit_sequences_survive_replay(server, apply, check):
+    invalid = "CREATE TABLE bad_identity (k text GENERATED ALWAYS AS IDENTITY)"
+    with pytest.raises(AssertionError, match="identity column type"):
+        server(invalid)
+    with pytest.raises(PlanError, match="identity column type"):
+        apply({}, invalid)
+    ddl = "CREATE TABLE public.counters (k int GENERATED ALWAYS AS IDENTITY, v serial)"
+    server(ddl)
+    snapshot = apply({}, ddl)
+    sql = "INSERT INTO counters DEFAULT VALUES"
+    expected = stock_plan(server, sql)
+    assert check(sql, snapshot)["explain"][0]["Plan"] == expected
+    with pytest.raises(PlanError, match="already exists"):
+        apply(snapshot, "CREATE TABLE public.counters_k_seq (v int)")
+
+
+@pytest.mark.parametrize(
+    "local_key", [True, False], ids=["leaf-primary-key", "inherited-primary-key"]
+)
+def test_partition_primary_key_nullability(server, apply, check, local_key):
+    parent = "CREATE TABLE public.p(k int) PARTITION BY RANGE(k)"
+    clause = "PRIMARY KEY (k)" if local_key else "k NOT NULL"
+    leaf = f"CREATE TABLE public.leaf PARTITION OF public.p ({clause}) FOR VALUES FROM (0) TO (10)"
+    ddl = f"{parent}; {leaf};"
+    snapshot = apply({}, ddl)
+    if not local_key:
+        alter = "ALTER TABLE public.p ADD PRIMARY KEY(k)"
+        snapshot = apply(snapshot, alter)
+        ddl += alter + ";"
+    query = "INSERT INTO leaf VALUES (1) ON CONFLICT (k) DO NOTHING"
+    stock = json.loads(server(f"BEGIN; {ddl} EXPLAIN (VERBOSE, FORMAT JSON) {query}; ROLLBACK;"))[
+        0
+    ]["Plan"]
+    assert snapshot["relations"][1]["columns"][0]["nullable"] is False
+    assert (
+        check(query, snapshot)["explain"][0]["Plan"]["Conflict Arbiter Indexes"]
+        == stock["Conflict Arbiter Indexes"]
+    )
+
+
+def test_like_including_identity(apply):
+    copy = "CREATE TABLE public.copy (LIKE public.source INCLUDING IDENTITY)"
+    with pytest.raises(PlanError, match="statement 2.*INCLUDING IDENTITY.*sequence options"):
+        apply({}, f"CREATE TABLE public.source(k int GENERATED ALWAYS AS IDENTITY); {copy}")
+    copied = apply({}, f"CREATE TABLE public.source(k int); {copy}")["relations"][1]
+    assert [column["name"] for column in copied["columns"]] == ["k"]

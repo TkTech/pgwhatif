@@ -138,7 +138,7 @@ generic = plan(
 # What happens if we removed the existing index? We'll see the plan drop to a
 # sequential scan.
 removed = plan(
-    sql,
+    "SELECT id FROM public.orders WHERE customer_id = $1 AND status = $2",
     snapshot=snapshot.apply("DROP INDEX public.orders_customer"),
     mode="custom",
     parameter_types=["bigint", "text"],
@@ -185,7 +185,7 @@ with_stats = deepcopy(snapshot)
 with_stats.relation("orders").extended_statistics = [stats]
 
 filtered = plan(
-    sql,
+    "SELECT id FROM public.orders WHERE customer_id = $1 AND status = $2",
     snapshot=with_stats,
     mode="custom",
     parameter_types=["bigint", "text"],

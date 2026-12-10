@@ -1,0 +1,4 @@
+SELECT id
+FROM orders
+ORDER BY id
+LIMIT $1;

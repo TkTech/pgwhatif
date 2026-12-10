@@ -1,0 +1,18 @@
+--- a/src/backend/storage/lmgr/lmgr.c
++++ b/src/backend/storage/lmgr/lmgr.c
+@@ -107,3 +107,6 @@
+ LockRelationOid(Oid relid, LOCKMODE lockmode)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return; /* Relation locks are local to the private catalog. */
++#endif
+ 	LOCKTAG		tag;
+--- a/src/backend/storage/lmgr/lmgr.c
++++ b/src/backend/storage/lmgr/lmgr.c
+@@ -229,3 +229,6 @@
+ UnlockRelationOid(Oid relid, LOCKMODE lockmode)
+ {
++#ifdef PGWHATIF_STANDALONE
++	return; /* Relation locks are local to the private catalog. */
++#endif
+ 	LOCKTAG		tag;

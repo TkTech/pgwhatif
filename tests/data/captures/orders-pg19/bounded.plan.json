@@ -1,0 +1,38 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Limit",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 0.29,
+      "Total Cost": 0.5,
+      "Plan Rows": 8,
+      "Plan Width": 4,
+      "Disabled": false,
+      "Output": [
+        "id"
+      ],
+      "Plans": [
+        {
+          "Node Type": "Index Only Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Scan Direction": "Forward",
+          "Index Name": "orders_id",
+          "Relation Name": "orders",
+          "Schema": "public",
+          "Alias": "orders",
+          "Startup Cost": 0.29,
+          "Total Cost": 266.29,
+          "Plan Rows": 10000,
+          "Plan Width": 4,
+          "Disabled": false,
+          "Output": [
+            "id"
+          ]
+        }
+      ]
+    }
+  }
+]

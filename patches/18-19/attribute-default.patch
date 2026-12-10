@@ -1,0 +1,11 @@
+--- a/src/backend/catalog/heap.c
++++ b/src/backend/catalog/heap.c
+@@ -2833,3 +2833,8 @@
+ 
++#ifdef PGWHATIF_STANDALONE
++		/* pgwhatif serializes the cooked expression returned below. */
++		defOid = pgwhatif_next_oid();
++#else
+ 		defOid = StoreAttrDefault(rel, colDef->attnum, expr, is_internal);
++#endif
+ 

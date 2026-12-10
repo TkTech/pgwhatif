@@ -1,0 +1,11 @@
+--- a/src/backend/parser/parse_utilcmd.c
++++ b/src/backend/parser/parse_utilcmd.c
+@@ -2951,6 +2951,8 @@
+ 	return index;
+ }
+ 
++#include "exclusion_constraint.inc"
++
+ /*
+  * transformCheckConstraints
+  *		handle CHECK constraints

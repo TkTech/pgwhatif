@@ -1,0 +1,11 @@
+--- a/src/backend/parser/parse_utilcmd.c
++++ b/src/backend/parser/parse_utilcmd.c
+@@ -1801,3 +1801,8 @@
+ 	{
++#ifdef PGWHATIF_STANDALONE
++		Oid constraintId = get_relation_idx_constraint_oid(source_idx->rd_index->indrelid,
++												   source_relid);
++#else
+ 		Oid			constraintId = get_index_constraint(source_relid);
++#endif
+ 

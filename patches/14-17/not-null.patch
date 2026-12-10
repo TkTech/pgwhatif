@@ -1,0 +1,13 @@
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -7997,5 +7997,9 @@
+ 	{
+-		((Form_pg_attribute) GETSTRUCT(tuple))->attnotnull = true;
++#ifdef PGWHATIF_STANDALONE
++		pgwhatif_set_not_null(rel, attnum);
++#else
++		((Form_pg_attribute) GETSTRUCT(tuple))->attnotnull = true;
+ 
+ 		CatalogTupleUpdate(attr_rel, &tuple->t_self, tuple);
++#endif
+ 

@@ -6,13 +6,13 @@ UV ?= uv
 QUALITY = $(UV) run --locked --only-group lint --python "$(PYTHON)"
 PYTEST = $(UV) run --locked --only-group test --python "$(PYTHON)" python -m pytest
 RELEASE = $(UV) run --locked --only-group release --python "$(PYTHON)"
-C_SOURCES := $(wildcard native/*.c native/*.h native/*.inc include/*.h tools/*.c tools/*.h)
+C_SOURCES := $(wildcard native/*.c native/*.h native/*.inc include/*.h tools/*.c tools/*.h tests/*.c)
 BUILD_FLAGS ?=
 
 major_arg = $(if $(VERSION),--version "$(VERSION)")
 cache_arg = $(if $(SOURCE_CACHE),--source-cache "$(SOURCE_CACHE)")
 
-.PHONY: help native web extract check-patches test verify lint lint-style lint-python lint-python-style lint-c lint-c-format install-hooks format wheel sdist release-wheel npm-pack
+.PHONY: help native web extract check-patches test memcheck verify lint lint-style lint-python lint-python-style lint-c lint-c-format install-hooks format wheel sdist release-wheel npm-pack
 
 help:
 	@printf '%s\n' \
@@ -21,6 +21,7 @@ help:
 	  'make extract     Export the C header, shared library, and LLVM bitcode' \
 	  'make check-patches  Apply the patch series to each pinned release' \
 	  'make test        Compare native plans with stock PostgreSQL' \
+	  'make memcheck    Run native differential cases under Valgrind (Linux)' \
 	  'make verify      Compare stock, native, and WebAssembly results' \
 	  'make install-hooks  Enable local pre-commit lint and type checks' \
 	  'make lint        Check Python and C (latest PostgreSQL headers, or VERSION=16)' \
@@ -41,6 +42,9 @@ web:
 
 test: native
 	$(PYTEST) tests $(if $(VERSION),--pg-version "$(VERSION)") $(if $(filter 1,$(LARGE)),--large)
+
+memcheck: native
+	$(PYTEST) tests $(if $(VERSION),--pg-version "$(VERSION)") --memcheck
 
 verify: native web
 	$(PYTEST) tests $(if $(VERSION),--pg-version "$(VERSION)") --web-dir "$(WEB_DIR)"

@@ -7,6 +7,7 @@
 #include "access/tableam.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_depend_d.h"
 #include "lib/stringinfo.h"
 #include "utils/rel.h"
 
@@ -36,7 +37,9 @@ Datum pgwhatif_export_catalog(PG_FUNCTION_ARGS)
         appendBinaryStringInfo(&out, (const char *)TupleDescAttr(desc, i),
                                ATTRIBUTE_FIXED_PART_SIZE);
     scan = table_beginscan_catalog(rel, 0, NULL);
-    while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL) {
+    /* Dependencies belong to the supplied snapshot. Only the layout of
+     * pg_depend comes from the build-time reference database. */
+    while (oid != DependRelationId && (tuple = heap_getnext(scan, ForwardScanDirection)) != NULL) {
         HeapTuple flat;
         /* Omit the exporter itself, including its temporary module pathname. */
         if (oid == ProcedureRelationId &&
