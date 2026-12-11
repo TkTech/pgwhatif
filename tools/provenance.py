@@ -15,6 +15,7 @@ def manifest(release: str) -> dict[str, str]:
     for pattern in (
         "patches/**/*.patch",
         "native/*",
+        "pgwhatif/catalog.py",
         "include/*.h",
         "tools/*.py",
         "tools/*.c",
@@ -24,11 +25,6 @@ def manifest(release: str) -> dict[str, str]:
             digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
             digest.update(hashlib.sha256(path.read_bytes()).digest())
     return {"release": release, "postgres_sha256": upstream, "adapter_sha256": digest.hexdigest()}
-
-
-def build_directory(release: str) -> Path:
-    # Stock catalogs and LLVM objects contain target-native data and code.
-    return ROOT / ".build" / sys.platform / platform.machine().lower() / release
 
 
 def native_manifest(release: str) -> dict[str, str]:

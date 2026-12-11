@@ -67,10 +67,30 @@ def generate(source: Path, base: Path, output: Path):
             re.findall(r'\{\s*"([\w.]+)",\s*PGC_.*?\n\s*\},\s*\n\s*&(\w+),', config, re.S)
         )
     types = {"bool": "bool", "integer": "int", "real": "double"}
+    metadata = {}
     declarations, entries = [], []
     for name, typ, default, low, high, unit in settings:
+        if name in {
+            "constraint_exclusion",
+            "search_path",
+            "TimeZone",
+            "DateStyle",
+            "IntervalStyle",
+            "timezone_abbreviations",
+        }:
+            metadata[name] = {
+                "type": typ,
+                "default": {
+                    "search_path": "public",
+                    "TimeZone": "GMT",
+                    "timezone_abbreviations": "Default",
+                    "DateStyle": "ISO, MDY",
+                }.get(name, default),
+                "unit": unit,
+            }
         if name not in COSTS and not (name.startswith("enable_") and typ == "bool"):
             continue
+        metadata[name] = {"type": typ, "default": default, "unit": unit, "min": low, "max": high}
         variable = variables[name]
         declarations.append(f"extern {types[typ]} {variable};")
         flags = {"": "0", "kB": "GUC_UNIT_KB", "8kB": "GUC_UNIT_BLOCKS"}[unit]
@@ -82,3 +102,4 @@ def generate(source: Path, base: Path, output: Path):
     output.write_text(
         "\n".join(declarations + ["static const Setting settings[] = {", *entries, "};", ""])
     )
+    return metadata

@@ -1,0 +1,2 @@
+WITH keys AS MATERIALIZED (SELECT id FROM merge_target)
+SELECT id FROM keys INTERSECT SELECT id FROM keys;

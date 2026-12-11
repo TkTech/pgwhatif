@@ -1,6 +1,9 @@
 /* Build tool. Only the unmodified reference backend loads this module. */
 #include "postgres.h"
 #include "fmgr.h"
+#include "utils/builtins.h"
+#include "utils/datetime.h"
+#include "utils/tzparser.h"
 #include "access/heapam.h"
 #include "access/heaptoast.h"
 #include "access/table.h"
@@ -13,6 +16,36 @@
 
 PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(pgwhatif_export_catalog);
+
+PG_FUNCTION_INFO_V1(pgwhatif_export_abbrevs);
+Datum pgwhatif_export_abbrevs(PG_FUNCTION_ARGS)
+{
+    TimeZoneAbbrevTable *table = load_tzoffsets(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+    if (!table)
+        elog(ERROR, "cannot load stock timezone abbreviations");
+    /* The stock table is malloc'd. Export only defined fields, leaving padding
+     * and process-local zone cache pointers zero in the distributed image. */
+    TimeZoneAbbrevTable *image = palloc0(table->tblsize);
+    image->tblsize = table->tblsize;
+    image->numabbrevs = table->numabbrevs;
+    for (int i = 0; i < table->numabbrevs; i++) {
+        const datetkn *src = &table->abbrevs[i];
+        datetkn *dest = &image->abbrevs[i];
+        strlcpy(dest->token, src->token, sizeof(dest->token));
+        dest->type = src->type;
+        dest->value = src->value;
+        if (src->type == DYNTZ) {
+            const DynamicZoneAbbrev *zone =
+                (const DynamicZoneAbbrev *)((const char *)table + src->value);
+            DynamicZoneAbbrev *copy = (DynamicZoneAbbrev *)((char *)image + src->value);
+            memcpy(copy->zone, zone->zone, strlen(zone->zone) + 1);
+        }
+    }
+    bytea *result = palloc(VARHDRSZ + table->tblsize);
+    SET_VARSIZE(result, VARHDRSZ + table->tblsize);
+    memcpy(VARDATA(result), image, table->tblsize);
+    PG_RETURN_BYTEA_P(result);
+}
 
 static void append_word(StringInfo out, uint32 value)
 {

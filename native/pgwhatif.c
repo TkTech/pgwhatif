@@ -6,13 +6,21 @@
 #include "snapshot.h"
 #include "access/session.h"
 #include "mb/pg_wchar.h"
-#include "pgtime.h"
+#include "timezone_input.h"
+#include "utils/guc.h"
+#if PG_VERSION_NUM >= 160000
+#include "utils/guc_hooks.h"
+#else
+#include "commands/variable.h"
+#endif
 #include "rewrite/rewriteHandler.h"
 #include "optimizer/planner.h"
 #include "parser/analyze.h"
 #include "nodes/params.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_type_d.h"
+#include "catalog/pg_am_d.h"
+#include "access/stratnum.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/parser.h"
@@ -30,6 +38,68 @@
 
 /* The runtime restores extracted globals to their initial values after every request. */
 static bool have_snapshot_time;
+static pg_tz *unknown_session_timezone;
+static bool unknown_date_order;
+
+void pgwhatif_require_date_order(void)
+{
+    if (unknown_date_order)
+        elog(ERROR, "this date requires the executing session's DateStyle");
+}
+
+static bool unknown_abbreviations;
+
+void pgwhatif_check_date_output(int style)
+{
+    if (style < 0 ||
+        (unknown_date_order && (style == USE_SQL_DATES || style == USE_POSTGRES_DATES)))
+        elog(ERROR, "this expression requires the executing session's DateStyle");
+}
+
+/* PostgreSQL tries abbreviation lookup before interpreting alphabetic date/time
+ * tokens. Even a weekday (SAT) can be redefined in a stock abbreviation set. */
+void pgwhatif_check_zone_token(const char *token, bool abbreviation_table)
+{
+    if (!*token || token[strspn(token, "abcdefghijklmnopqrstuvwxyz")] != '\0')
+        return;
+#if PG_VERSION_NUM >= 180000
+    if (unknown_session_timezone)
+        elog(ERROR, "the time zone token %s requires the executing session's TimeZone", token);
+#endif
+    if (abbreviation_table && unknown_abbreviations)
+        elog(ERROR,
+             "the time zone token %s requires the executing session's timezone_abbreviations",
+             token);
+}
+
+/* Format resolved constants after planning. Persist DDL in ISO format so it
+ * can be read back in another session. */
+SnapshotDisplay pgwhatif_begin_display(bool canonical)
+{
+    SnapshotDisplay saved = {session_timezone, DateStyle, IntervalStyle};
+    if (unknown_session_timezone && session_timezone == unknown_session_timezone)
+        session_timezone = pg_tzset("UTC");
+    if (canonical || DateStyle < 0 ||
+        (unknown_date_order && (DateStyle == USE_SQL_DATES || DateStyle == USE_POSTGRES_DATES)))
+        DateStyle = USE_ISO_DATES;
+    if (canonical || IntervalStyle < 0)
+        IntervalStyle = INTSTYLE_POSTGRES;
+    return saved;
+}
+
+void pgwhatif_end_display(SnapshotDisplay saved)
+{
+    DateStyle = saved.date_style;
+    IntervalStyle = saved.interval_style;
+    session_timezone = saved.zone;
+}
+
+void pgwhatif_check_timezone(const pg_tz *tz)
+{
+    if (unknown_session_timezone && tz == unknown_session_timezone)
+        elog(ERROR, "this expression requires the executing session's TimeZone");
+}
+
 static int64 snapshot_time;
 
 int64 pgwhatif_snapshot_time(void)
@@ -253,6 +323,21 @@ static const char *path_name(NodeTag tag)
     }
 }
 
+static int query_block;
+static int next_query_block;
+
+int pgwhatif_enter_query_block(void)
+{
+    int previous = query_block;
+    query_block = ++next_query_block;
+    return previous;
+}
+
+void pgwhatif_leave_query_block(int previous)
+{
+    query_block = previous;
+}
+
 static bool trace_event(void)
 {
     if (!trace)
@@ -263,6 +348,7 @@ static bool trace_event(void)
     }
     if (trace_count++)
         appendStringInfoChar(trace, ',');
+    appendStringInfo(trace, "{\"query_block\":%d,", query_block);
     return true;
 }
 
@@ -318,7 +404,7 @@ void pgwhatif_path(RelOptInfo *rel, Path *path, const char *decision)
     if (!trace_event())
         return;
     appendStringInfo(trace,
-                     "{\"kind\":\"path\",\"group\":%d,\"path\":\"%s\",\"decision\":\"%s\","
+                     "\"kind\":\"path\",\"group\":%d,\"path\":\"%s\",\"decision\":\"%s\","
                      "\"rows\":%.17g,\"startup_cost\":%.17g,\"total_cost\":%.17g",
                      decision_group(rel), path_name(path->pathtype), decision,
                      pgwhatif_finite_estimate(path->rows),
@@ -335,7 +421,7 @@ void pgwhatif_comparison(Path *candidate, Path *existing, bool replaced, bool pa
     Path *loser = replaced ? existing : candidate;
     if (!trace_event())
         return;
-    appendStringInfo(trace, "{\"group\":%d", decision_group(candidate->parent));
+    appendStringInfo(trace, "\"group\":%d", decision_group(candidate->parent));
     trace_relations(candidate->parent->relids);
     trace_index("index", kept);
     trace_index("alternative_index", loser);
@@ -358,7 +444,7 @@ void pgwhatif_selectivity(Node *clause, Selectivity fraction)
 {
     if (!trace_event())
         return;
-    appendStringInfo(trace, "{\"kind\":\"selectivity\",\"fraction\":%.17g",
+    appendStringInfo(trace, "\"kind\":\"selectivity\",\"fraction\":%.17g",
                      pgwhatif_finite_estimate(fraction));
     if (is_opclause(clause)) {
         char *op = get_opname(((OpExpr *)clause)->opno);
@@ -458,9 +544,64 @@ void pgwhatif_load_snapshot(JsonbContainer *snap)
 {
     ListCell *lc;
     pgwhatif_settings(NULL);
+    pgwhatif_default_tablespace(snap);
     if (snap) {
         List *relations = pgwhatif_items(snap, "relations");
         char *locale = pgwhatif_string_field(snap, "database_collation", "C");
+        JsonbValue *options = pgwhatif_field(snap, "settings");
+        bool require_order = pgwhatif_flag(snap, "require_session_datestyle", false);
+        DateOrder = require_order ? -1 : DATEORDER_MDY;
+        DateStyle = require_order ? -1 : USE_ISO_DATES;
+        const char *default_style = require_order ? "" : "ISO, MDY";
+        char *style =
+            options ? pgwhatif_string_field(pgwhatif_object(options), "DateStyle", default_style)
+                    : pstrdup(default_style);
+        int parsed[2];
+        void *style_state = parsed;
+        if (!check_datestyle(&style, &style_state, PGC_S_SESSION))
+            elog(ERROR, "invalid session DateStyle: %s", style);
+        assign_datestyle(style, style_state);
+        unknown_date_order = DateOrder < 0;
+        if (unknown_date_order)
+            DateOrder = DATEORDER_MDY;
+        JsonbValue *interval =
+            options ? pgwhatif_field(pgwhatif_object(options), "IntervalStyle") : NULL;
+        IntervalStyle =
+            pgwhatif_flag(snap, "require_session_intervalstyle", false) ? -1 : INTSTYLE_POSTGRES;
+        if (interval) {
+            const char *value = pgwhatif_string_value(interval);
+            static const char *const names[] = {[INTSTYLE_POSTGRES] = "postgres",
+                                                [INTSTYLE_POSTGRES_VERBOSE] = "postgres_verbose",
+                                                [INTSTYLE_SQL_STANDARD] = "sql_standard",
+                                                [INTSTYLE_ISO_8601] = "iso_8601"};
+            int i;
+            for (i = 0; i < lengthof(names); i++)
+                if (!pg_strcasecmp(value, names[i]))
+                    break;
+            if (i == lengthof(names))
+                elog(ERROR, "invalid session IntervalStyle: %s", value);
+            IntervalStyle = i;
+        }
+        JsonbValue *set =
+            options ? pgwhatif_field(pgwhatif_object(options), "timezone_abbreviations") : NULL;
+        unknown_abbreviations = pgwhatif_flag(snap, "require_session_timezone", false) && !set;
+        if (set)
+            pgwhatif_set_abbreviations(pgwhatif_string_value(set));
+        char *zone =
+            options ? pgwhatif_string_field(pgwhatif_object(options), "TimeZone", "GMT") : "GMT";
+        bool unknown_zone = pgwhatif_flag(snap, "require_session_timezone", false) &&
+                            (!options || !pgwhatif_field(pgwhatif_object(options), "TimeZone"));
+        /* A private POSIX zone distinguishes implicit conversions from explicit GMT. */
+        unknown_session_timezone = NULL;
+        if (unknown_zone)
+            zone = "PGWHATIF0";
+        pg_tz *resolved_zone;
+        void *timezone_state = &resolved_zone;
+        if (!check_timezone(&zone, &timezone_state, PGC_S_SESSION))
+            elog(ERROR, "unsupported session TimeZone: %s", zone);
+        assign_timezone(zone, timezone_state);
+        if (unknown_zone)
+            unknown_session_timezone = session_timezone;
         pgwhatif_database_collation(locale);
         if (pgwhatif_field(snap, "as_of_unix_ms")) {
             /* Milliseconds since 1970, in the civil date range 0001 through 9999. */
@@ -496,6 +637,42 @@ void pgwhatif_load_snapshot(JsonbContainer *snap)
     }
 }
 
+/* The field table is generated from the Python snapshot models at build time. */
+static void validate_fields(JsonbContainer *object, const char *model)
+{
+    static const struct {
+        const char *model, *field, *child;
+    } fields[] = {
+#include "snapshot_fields.inc"
+    };
+    check_stack_depth();
+    if (!strcmp(model, "IndexOrDefinition"))
+        model = pgwhatif_field(object, "definition") ? "IndexDefinition" : "Index";
+    JsonbIterator *iter = JsonbIteratorInit(object);
+    JsonbValue value;
+    JsonbIteratorToken token;
+    while ((token = JsonbIteratorNext(&iter, &value, true)) != WJB_DONE) {
+        if (token != WJB_KEY)
+            continue;
+        const char *key = pgwhatif_string_value(&value);
+        size_t i;
+        for (i = 0; i < lengthof(fields); i++)
+            if (!strcmp(fields[i].model, model) && !strcmp(fields[i].field, key))
+                break;
+        if (i == lengthof(fields))
+            elog(ERROR, "Unknown field %s.%s", model, key);
+        JsonbIteratorNext(&iter, &value, true);
+        if (!fields[i].child || value.type == jbvNull)
+            continue;
+        if (value.type == jbvBinary && JsonContainerIsArray(value.val.binary.data)) {
+            ListCell *lc;
+            foreach (lc, pgwhatif_items(object, key))
+                validate_fields(pgwhatif_object(lfirst(lc)), fields[i].child);
+        } else
+            validate_fields(pgwhatif_object(&value), fields[i].child);
+    }
+}
+
 static char *plan_request(const char *input)
 {
     Jsonb *json = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(input)));
@@ -516,6 +693,8 @@ static char *plan_request(const char *input)
     ParamListInfo bindings = NULL;
     char *document, *spans;
     Node *stmt;
+    if (snapshot)
+        validate_fields(pgwhatif_object(snapshot), "Snapshot");
     int i, nparams;
     bool generic = !strcmp(mode, "generic");
 
@@ -619,6 +798,7 @@ static char *plan_request(const char *input)
     trace_count = 0;
     trace_truncated = false;
     if (query->commandType != CMD_SELECT || query->hasModifyingCTE) {
+        pgwhatif_check_rewrite_rules((Node *)query, NULL);
         List *rewritten = QueryRewrite(query);
         if (list_length(rewritten) != 1)
             elog(ERROR, "expected a single rewritten query");
@@ -633,7 +813,7 @@ static char *plan_request(const char *input)
 #endif
     );
     trace = NULL;
-    document = pgwhatif_explain(planned);
+    document = pgwhatif_explain(planned, bindings, generic && nparams > 0);
     return psprintf("{\"origin\":\"simulated\",\"observed\":%s,\"version\":\"%s\",\"mode\":\"%s\","
                     "\"explain\":%s,"
                     "\"source_spans\":%s,\"trace\":[%s],\"trace_truncated\":%s,\"warnings\":[%s]}",
@@ -688,7 +868,7 @@ void pgwhatif_relation(Index varno, Oid oid)
         return;
     name = get_rel_name(oid);
     schema = get_namespace_name(get_rel_namespace(oid));
-    appendStringInfo(trace, "{\"kind\":\"relation\",\"number\":%u,\"name\":", varno);
+    appendStringInfo(trace, "\"kind\":\"relation\",\"number\":%u,\"name\":", varno);
     escape_json(trace, quote_qualified_identifier(schema, name));
     appendStringInfoChar(trace, '}');
 }
@@ -699,7 +879,7 @@ void pgwhatif_estimator(PlannerInfo *root, List *args, Oid function, Oid op, dou
     bool first = true;
     if (!trace_event())
         return;
-    appendStringInfo(trace, "{\"kind\":\"estimator\",\"fraction\":%.17g,\"function\":",
+    appendStringInfo(trace, "\"kind\":\"estimator\",\"fraction\":%.17g,\"function\":",
                      pgwhatif_finite_estimate(fraction));
     escape_json(trace, get_func_name(function));
     appendStringInfoString(trace, ",\"operator\":");
@@ -725,7 +905,27 @@ void pgwhatif_estimator(PlannerInfo *root, List *args, Oid function, Oid op, dou
             continue;
         if (!first)
             appendStringInfoChar(trace, ',');
-        escape_json(trace, quote_qualified_identifier(get_rel_name(rte->relid), column));
+        appendStringInfo(trace, "{\"relation_number\":%u,\"schema\":", var->varno);
+        escape_json(trace, get_namespace_name(get_rel_namespace(rte->relid)));
+        appendStringInfoString(trace, ",\"table\":");
+        escape_json(trace, get_rel_name(rte->relid));
+        appendStringInfoString(trace, ",\"name\":");
+        escape_json(trace, column);
+        RelOptInfo *rel = root->simple_rel_array && var->varno < root->simple_rel_array_size
+                              ? root->simple_rel_array[var->varno]
+                              : NULL;
+        ListCell *index_cell;
+        foreach (index_cell, rel ? rel->indexlist : NIL) {
+            IndexOptInfo *index = lfirst_node(IndexOptInfo, index_cell);
+            if (index->relam == BTREE_AM_OID && index->indpred == NIL &&
+                index->indexkeys[0] == var->varattno &&
+                index->indexcollations[0] == var->varcollid &&
+                get_op_opfamily_strategy(op, index->opfamily[0]) == BTEqualStrategyNumber) {
+                appendStringInfoString(trace, ",\"equality_indexed\":true");
+                break;
+            }
+        }
+        appendStringInfoChar(trace, '}');
         first = false;
     }
     appendStringInfoString(trace, "]}");

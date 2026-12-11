@@ -19,7 +19,10 @@ export async function loadPlanner(version, base = new URL('./', import.meta.url)
   if (pg._pgwhatif_abi_version() !== 3) throw new Error('Incompatible planner ABI');
   return {
     request(request) {
-      const input = pg.stringToNewUTF8(JSON.stringify(request));
+      const input = pg.stringToNewUTF8(JSON.stringify(request, (key, value) => {
+        if (typeof value === "number" && !Number.isFinite(value)) throw new Error(`Non-finite number in planner input: ${key}`);
+        return value;
+      }));
       let output;
       try {
         output = pg.ccall('pgwhatif_request', 'pointer', ['pointer'], [input]);

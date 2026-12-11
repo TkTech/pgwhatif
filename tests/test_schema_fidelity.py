@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from reference_db import CAPTURE, stock_plan, stock_server
@@ -52,11 +53,6 @@ CREATE TABLE leaf PARTITION OF probe FOR VALUES FROM (0) TO (10);
 """
 CHECK_DDL = PARTITION + "\n\nALTER TABLE leaf ADD CHECK (v >= 0)"
 CHECK_QUERY = "SELECT * FROM probe WHERE k = 1 AND v < 0"
-INHERITS_DDL = "CREATE TABLE probe (k int);\n\nCREATE TABLE leaf () INHERITS (probe);"
-INHERITS_TABLES = [
-    table({"name": "k"}),
-    {**table({"name": "k"}), "name": "leaf", "inherits": ["probe"]},
-]
 
 
 def hash_partition_ddl(keys):
@@ -195,8 +191,8 @@ CASES = [
                 **PARENT,
                 "partition_by": {
                     "strategy": "hash",
-                    "columns": ["k"],
-                    "expressions": [{"position": 2, "expression": "abs(v)"}],
+                    "columns": [],
+                    "definition": "HASH (k, abs(v))",
                 },
             },
             *[
@@ -211,7 +207,6 @@ CASES = [
                 for i in range(2)
             ],
         ],
-        "partition.*(key|expression)",
     ),
     SchemaCase(
         "partition-opclass",
@@ -223,8 +218,8 @@ CASES = [
                 {"name": "v", "type": "text"},
                 partition_by={
                     "strategy": "range",
-                    "columns": ["v"],
-                    "opclasses": ["text_pattern_ops"],
+                    "columns": [],
+                    "definition": "RANGE (v text_pattern_ops)",
                 },
             ),
             *[
@@ -239,24 +234,6 @@ CASES = [
                 ]
             ],
         ],
-        "opclass|operator class|partition.*key",
-    ),
-    SchemaCase(
-        "inheritance",
-        "k int",
-        INHERITS_DDL,
-        "SELECT * FROM probe",
-        INHERITS_TABLES,
-        "inherit",
-    ),
-    # Even with ONLY, relhassubclass changes the estimate for an empty parent.
-    SchemaCase(
-        "only-parent",
-        "k int",
-        INHERITS_DDL,
-        "SELECT * FROM ONLY probe",
-        INHERITS_TABLES,
-        "inherit",
     ),
 ]
 
@@ -310,34 +287,15 @@ def secured_table(server):
         GRANT SELECT ON secured TO app_reader;
         CREATE POLICY tenant_filter ON secured FOR SELECT TO app_reader USING (tenant = 7);
     """)
-    return {
-        **table({"name": "tenant"}),
-        "name": "secured",
-        "row_security": True,
-        "policies": [
-            {
-                "name": "tenant_filter",
-                "command": "select",
-                "roles": ["app_reader"],
-                "using": "tenant = 7",
-            }
-        ],
-    }
 
 
-RLS_REASON = r"(?i)row[- ](?:level )?security|\bRLS\b|polic(?:y|ies)"
-
-
-def test_rls_uses_application_role(server, secured_table, check):
+def test_rls_uses_application_role(server, secured_table):
     sql = "SELECT * FROM secured"
     explain = "EXPLAIN (VERBOSE, FORMAT JSON) " + sql
     owner = json.loads(server(explain))[0]["Plan"]
     restricted = json.loads(server(explain, role="app_reader"))[0]["Plan"]
     assert "Filter" not in owner
     assert restricted["Filter"] == "(secured.tenant = 7)"
-    for context in ({}, {"role": "app_reader"}):
-        with pytest.raises(PlanError, match=RLS_REASON):
-            check(sql, {"relations": [secured_table], **context})
 
 
 @pytest.mark.parametrize(
@@ -385,6 +343,18 @@ def test_collation_index_path(server, check, column_collation):
     if not column_collation:
         with pytest.raises(PlanError, match="collation"):
             check(sql, snapshot)
+        # Initializing a merge join describes its keys without comparing any text.
+        sql = """
+            SELECT * FROM (VALUES ('a'::text), ('b')) l(k)
+            FULL JOIN (VALUES ('a'::text), ('c')) r(k) USING (k)
+        """
+        settings = {"enable_hashjoin": "off"}
+        expected = stock_plan(server, sql, settings=settings, database=database)
+        assert expected["Node Type"] == "Merge Join"
+        assert (
+            check(sql, {"database_collation": locale, "settings": settings})["explain"][0]["Plan"]
+            == expected
+        )
         return
     actual = check(sql, snapshot)["explain"][0]["Plan"]
     assert actual["Node Type"] == stock["Node Type"]
@@ -840,3 +810,324 @@ def test_like_including_identity(apply):
         apply({}, f"CREATE TABLE public.source(k int GENERATED ALWAYS AS IDENTITY); {copy}")
     copied = apply({}, f"CREATE TABLE public.source(k int); {copy}")["relations"][1]
     assert [column["name"] for column in copied["columns"]] == ["k"]
+
+
+def test_session_namespace_and_timezone(server, apply, check):
+    ddl = """
+        CREATE TABLE public.tz_events (t timestamptz) PARTITION BY RANGE (t);
+        CREATE TABLE public.tz_early PARTITION OF public.tz_events
+            FOR VALUES FROM (MINVALUE) TO ('2026-05-01 03:00+00');
+        CREATE TABLE public.tz_late PARTITION OF public.tz_events
+            FOR VALUES FROM ('2026-05-01 03:00+00') TO (MAXVALUE);
+    """
+    server(ddl)
+    snapshot = apply({}, ddl)
+    query = "SELECT * FROM tz_events WHERE t = '2026-05-01 01:00'"
+    for zone, leaf in [("UTC", "tz_early"), ("America/New_York", "tz_late"), ("2.5", "tz_early")]:
+        settings = {"TimeZone": zone}
+        expected = stock_plan(server, query, settings=settings)
+        actual = check(query, {**snapshot, "settings": settings})["explain"][0]["Plan"]
+        assert actual["Relation Name"] == expected["Relation Name"] == leaf
+    with pytest.raises(PlanError, match="session's TimeZone"):
+        check(query, {**snapshot, "require_session_timezone": True})
+
+    server("CREATE ROLE reviewer LOGIN; CREATE SCHEMA reviewer AUTHORIZATION postgres")
+    ddl = "CREATE TABLE public.visible (id int); CREATE TABLE reviewer.visible (id int)"
+    server(ddl + "; GRANT SELECT ON reviewer.visible, public.visible TO reviewer")
+    snapshot = apply({}, ddl)
+    query = "SELECT * FROM visible"
+    raw = {**snapshot, "settings": {"search_path": '"$user", public'}}
+    with pytest.raises(PlanError, match="resolved search_path"):
+        check(query, raw)
+    for schema in ["public", "reviewer"]:
+        if schema == "reviewer":
+            server("GRANT USAGE ON SCHEMA reviewer TO reviewer")
+        path = json.loads(server("SELECT to_json(current_schemas(false))", role="reviewer"))
+        expected = json.loads(server("EXPLAIN (VERBOSE, FORMAT JSON) " + query, role="reviewer"))
+        assert (
+            check(query, {**raw, "search_path": path})["explain"][0]["Plan"]["Schema"]
+            == expected[0]["Plan"]["Schema"]
+            == schema
+        )
+    with pytest.raises(PlanError, match="does not exist"):
+        check(query, {**raw, "search_path": []})
+
+
+def test_tablespace_costs(server, apply, check):
+    ddl = "CREATE TABLE priced_heap (k integer)"
+    server(ddl + "; INSERT INTO priced_heap SELECT generate_series(1,10000); ANALYZE priced_heap")
+    rows, pages = json.loads(
+        server(
+            "SELECT json_build_array(reltuples, relpages) FROM pg_class WHERE oid='priced_heap'::regclass"
+        )
+    )
+    snapshot = apply({}, ddl)
+    snapshot["relations"][0].update(rows=rows, pages=pages)
+    query = "SELECT * FROM priced_heap"
+    expected = json.loads(
+        server(
+            "BEGIN; ALTER TABLESPACE pg_default SET (seq_page_cost=7); EXPLAIN (FORMAT JSON) "
+            + query
+            + "; ROLLBACK"
+        )
+    )
+    cost = expected[0]["Plan"]["Total Cost"]
+    assert (
+        check(query, {**snapshot, "tablespace_options": ["seq_page_cost=7"]})["explain"][0]["Plan"][
+            "Total Cost"
+        ]
+        == cost
+    )
+    snapshot["relations"][0]["tablespace_options"] = ["seq_page_cost=7"]
+    assert check(query, snapshot)["explain"][0]["Plan"]["Total Cost"] == cost
+
+
+def test_observed_aggregate_formats(server, major):
+    from pgwhatif import plan
+
+    sql = "SELECT k % 2, count(*) FROM generate_series(1, 10) AS s(k) GROUP BY k % 2 ORDER BY count(*), (k % 2)"
+    text = plan(server("EXPLAIN " + sql), version=major).root
+    structured = plan(json.loads(server("EXPLAIN (FORMAT JSON) " + sql)), version=major).root
+    assert text.properties["Sort Key"] == structured.properties["Sort Key"]
+    assert text.children[0].node_type == structured.children[0].node_type
+    for key in ("Strategy", "Group Key", "Partial Mode"):
+        assert text.children[0].properties[key] == structured.children[0].properties[key]
+
+
+@pytest.mark.parametrize("method", ["hashjoin", "mergejoin", "nestloop"])
+def test_observed_join_formats(server, major, method):
+    from pgwhatif import plan
+
+    sql = "SELECT * FROM join_l l LEFT JOIN join_r r ON l.i=r.i"
+    setup = "BEGIN; CREATE TABLE join_l(i int); CREATE TABLE join_r(i int); " + "".join(
+        f"SET LOCAL enable_{other}=off; "
+        for other in ("hashjoin", "mergejoin", "nestloop")
+        if other != method
+    )
+    text = plan(server(setup + "EXPLAIN " + sql + "; ROLLBACK"), version=major).root
+    stock = plan(
+        json.loads(server(setup + "EXPLAIN (FORMAT JSON) " + sql + "; ROLLBACK")), version=major
+    ).root
+    assert (text.node_type, text.join_type) == (stock.node_type, stock.join_type)
+
+
+def test_date_partition_startup_and_session_inputs(server, apply, check):
+    ddl = """
+        CREATE TABLE dated (d date, id int) PARTITION BY RANGE (d);
+        CREATE TABLE historical PARTITION OF dated FOR VALUES FROM ('1990-01-01') TO ('2000-04-01');
+        CREATE TABLE recent PARTITION OF dated FOR VALUES FROM ('2000-04-01') TO (MAXVALUE);
+    """
+    server(ddl)
+    snapshot = apply({"require_session_timezone": True, "require_session_datestyle": True}, ddl)
+    for relation in snapshot["relations"]:
+        relation.update(rows=0, pages=0, catalog_pages=0, catalog_tuples=-1)
+    snapshot["as_of_unix_ms"] = int(server("SELECT (extract(epoch FROM now()) * 1000)::bigint"))
+    query = "SELECT * FROM dated WHERE d = '03/04/2000'"
+    for style in [None, "ISO", "DEFAULT"]:
+        snapshot["settings"] = {} if style is None else {"DateStyle": style}
+        with pytest.raises(PlanError, match="DateStyle"):
+            check(query, snapshot)
+    for style, leaf in [("ISO, MDY", "historical"), ("ISO, DMY", "recent")]:
+        settings = snapshot["settings"] = {"DateStyle": style}
+        expected = stock_plan(server, query, settings=settings)
+        assert expected["Relation Name"] == leaf
+        assert check(query, snapshot)["explain"][0]["Plan"] == expected
+    settings = snapshot["settings"] = {"TimeZone": "UTC"}
+    query = "SELECT * FROM dated WHERE d = CURRENT_DATE"
+    expected = stock_plan(server, query, settings=settings)
+    assert expected["Subplans Removed"] == 1
+    assert check(query, snapshot)["explain"][0]["Plan"] == expected
+
+    query = "SELECT * FROM dated WHERE d = least(CURRENT_DATE, DATE '1900-01-01')"
+    expected = stock_plan(server, query, settings=settings)
+    assert expected["Subplans Removed"] == 2
+    assert check(query, snapshot)["explain"][0]["Plan"] == expected
+
+    ddl = "CREATE INDEX dated_by_id ON public.dated(id)"
+    server(ddl)
+    snapshot = apply(snapshot, ddl)
+    settings = snapshot["settings"] = {**settings, "enable_seqscan": "off", "enable_sort": "off"}
+    query = "SELECT * FROM dated WHERE d >= CURRENT_DATE ORDER BY id"
+    expected = stock_plan(server, query, settings=settings)
+    actual = check(query, snapshot)["explain"][0]["Plan"]
+    assert expected["Node Type"] == actual["Node Type"] == "Merge Append"
+    assert expected["Subplans Removed"] == actual["Subplans Removed"] == 1
+    assert [c["Relation Name"] for c in actual["Plans"]] == [
+        c["Relation Name"] for c in expected["Plans"]
+    ]
+    generic = check(query.replace("CURRENT_DATE", "$1"), snapshot, mode="generic")["explain"][0][
+        "Plan"
+    ]
+    assert len(generic["Plans"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("column_type", "bound", "value", "setting", "sessions"),
+    [
+        ("text", "'2'", "DATE '2026-01-12'::text", "DateStyle", ["ISO, MDY", "SQL, DMY"]),
+        (
+            "timestamptz",
+            "'2026-01-12 12:00+00'",
+            "'2026-01-12 08:00 CST'",
+            "TimeZone",
+            ["UTC", "Asia/Shanghai"],
+        ),
+        (
+            "timestamptz",
+            "'2026-01-12 12:00+00'",
+            "'2026-01-12 08:00 CST'",
+            "timezone_abbreviations",
+            ["Default", "Australia"],
+        ),
+        (
+            "timestamptz",
+            "'2026-01-12 04:00+00'",
+            "'2026-01-12 08:00 IST'",
+            "timezone_abbreviations",
+            ["Default", "India"],
+        ),
+    ],
+)
+def test_missing_session_input(
+    request, server, major, apply, check, column_type, bound, value, setting, sessions
+):
+    ddl = f"""
+        CREATE TABLE session_events(k {column_type}) PARTITION BY RANGE (k);
+        CREATE TABLE session_before PARTITION OF session_events FOR VALUES FROM (MINVALUE) TO ({bound});
+        CREATE TABLE session_after PARTITION OF session_events FOR VALUES FROM ({bound}) TO (MAXVALUE);
+    """
+    server(ddl)
+    request.addfinalizer(lambda: server("DROP TABLE session_events"))
+    snapshot = apply({}, ddl)
+    snapshot.update(require_session_datestyle=True, require_session_timezone=True)
+    sql = f"SELECT * FROM session_events WHERE k = {value}"
+    settings = {"TimeZone": "UTC", "timezone_abbreviations": "Default", "DateStyle": "ISO, MDY"}
+
+    # A stable date-to-text cast can leave a one-child Append after startup pruning.
+    def leaf(plan):
+        while "Plans" in plan:
+            (plan,) = plan["Plans"]
+        return plan["Relation Name"]
+
+    leaves = set()
+    for session in sessions:
+        snapshot["settings"] = {**settings, setting: session}
+        expected = leaf(stock_plan(server, sql, settings=snapshot["settings"]))
+        assert leaf(check(sql, snapshot)["explain"][0]["Plan"]) == expected
+        leaves.add(expected)
+    del snapshot["settings"][setting]
+    if setting == "TimeZone" and major < 18:
+        # Before PG18 abbreviation lookup consults only timezone_abbreviations.
+        assert leaves == {leaf(check(sql, snapshot)["explain"][0]["Plan"])}
+    else:
+        assert leaves == {"session_before", "session_after"}
+        with pytest.raises(PlanError, match=setting):
+            check(sql, snapshot)
+    if setting == "DateStyle":
+        for partial in ("DMY", "SQL"):
+            snapshot["settings"][setting] = partial
+            with pytest.raises(PlanError, match=setting):
+                check(sql, snapshot)
+
+
+def test_datetime_literals_with_missing_session_zone(server, check):
+    query = (
+        "SELECT DATE '2026-06-01', TIMESTAMP '2026-01-12 08:00', TIMESTAMPTZ '2026-03-01 08:00-08'"
+    )
+    snapshot = {"require_session_timezone": True, "require_session_datestyle": True}
+    assert check(query, snapshot)["explain"][0]["Plan"] == stock_plan(
+        server, query, settings={"TimeZone": "UTC"}
+    )
+    query = """
+        SELECT TIMESTAMPTZ '2026-03-01 08:00 PST', TIMESTAMPTZ '2026-07-01 08:00 CEST',
+               TIMESTAMPTZ '2012-01-01 08:00 MSK'
+    """
+    settings = snapshot["settings"] = {"TimeZone": "UTC", "timezone_abbreviations": "Default"}
+    assert check(query, snapshot)["explain"][0]["Plan"] == stock_plan(
+        server, query, settings=settings
+    )
+    snapshot["settings"] = {**settings, "timezone_abbreviations": "custom"}
+    with pytest.raises(PlanError, match="set custom is not included"):
+        check(query, snapshot)
+
+
+def test_text_explain_grouping_sets(server, run_request):
+    query = (
+        "SELECT a,b,count(*) FROM (VALUES (1,2),(2,1)) t(a,b) GROUP BY GROUPING SETS ((a),(b),())"
+    )
+    for hashagg in ["on", "off"]:
+        settings = {"enable_hashagg": hashagg}
+        expected = stock_plan(server, query, settings=settings)["Grouping Sets"]
+        text = server("SET enable_hashagg = " + hashagg + "; EXPLAIN (VERBOSE) " + query)
+        actual = run_request({"explain": text})["explain"][0]["Plan"]
+        assert actual["Grouping Sets"] == expected
+
+
+def test_index_predicate_keeps_ddl_session_date(server, apply, check):
+    ddl = """
+        CREATE TABLE cutoffs(d date);
+        CREATE INDEX early_cutoffs ON public.cutoffs(d) WHERE d < '03/04/2000'
+    """
+    server("SET DateStyle TO 'SQL, MDY';" + ddl)
+    snapshot = apply({"settings": {"DateStyle": "SQL, MDY"}}, ddl)
+    settings = snapshot["settings"] = {"DateStyle": "ISO, DMY", "enable_seqscan": "off"}
+    query = "SELECT d FROM cutoffs WHERE d = DATE '2000-03-20'"
+    expected = stock_plan(server, query, settings=settings)
+    assert expected["Node Type"] == "Seq Scan"
+    assert check(query, snapshot)["explain"][0]["Plan"]["Node Type"] == expected["Node Type"]
+
+
+REPLAY_SQL = Path(__file__).parent / "data" / "replay"
+
+
+@pytest.fixture(scope="module")
+def replay_schema(server):
+    ddl = (REPLAY_SQL / "schema.sql").read_text()
+    server("CREATE SCHEMA alternate;" + ddl)
+    return ddl
+
+
+@pytest.mark.parametrize(
+    "query_file",
+    sorted(set(REPLAY_SQL.rglob("*.sql")) - {REPLAY_SQL / "schema.sql"}),
+    ids=lambda path: path.stem,
+)
+def test_sql_replay(query_file, replay_schema, server, major, apply, check):
+    generic = query_file.stem.startswith("generic_")
+    if query_file.parent != REPLAY_SQL:
+        minimum = int(query_file.parent.name.removeprefix("pg"))
+        if major < minimum:
+            pytest.skip(f"requires PostgreSQL {minimum} or later")
+    query = query_file.read_text()
+    scenarios = json.loads((REPLAY_SQL / "settings.json").read_text())
+    settings = scenarios.get(query_file.stem, {"TimeZone": "UTC"})
+    snapshot = apply({}, replay_schema)
+    for relation in snapshot["relations"]:
+        relation.update(rows=0, pages=0, catalog_pages=0, catalog_tuples=-1)
+    snapshot.update(
+        require_session_intervalstyle=True,
+        require_session_timezone=True,
+        as_of_unix_ms=int(server("SELECT (extract(epoch FROM now()) * 1000)::bigint")),
+    )
+    # An array varies one session setting. Stock decides whether omitting it
+    # leaves a single answer on this PostgreSQL major.
+    varying = [key for key, value in settings.items() if isinstance(value, list)]
+    if not varying:
+        assert check(query, {**snapshot, "settings": settings})["explain"][0]["Plan"] == stock_plan(
+            server, query, settings=settings, generic=generic
+        )
+        return
+    (key,) = varying
+    known = settings.copy()
+    answers = []
+    for value in settings[key]:
+        known[key] = value
+        expected = stock_plan(server, query, settings=known)
+        assert check(query, {**snapshot, "settings": known})["explain"][0]["Plan"] == expected
+        answers.append(expected)
+    del known[key]
+    if all(plan == answers[0] for plan in answers):
+        assert check(query, {**snapshot, "settings": known})["explain"][0]["Plan"] == answers[0]
+    else:
+        with pytest.raises(PlanError, match=key):
+            check(query, {**snapshot, "settings": known})

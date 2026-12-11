@@ -7,6 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from stock import pg_config_path
+
 CATALOGS = (
     "pg_namespace",
     "pg_type",
@@ -39,12 +41,6 @@ CATALOGS = (
 
 def literal(value):
     return "'" + str(value).replace("'", "''") + "'"
-
-
-def pg_config_path(base: Path, option: str) -> Path:
-    return Path(
-        subprocess.check_output([base / "reference/bin/pg_config", option], text=True).strip()
-    )
 
 
 def generate(base: Path, output: Path):
@@ -80,6 +76,18 @@ def generate(base: Path, output: Path):
                 f"COPY (SELECT pgwhatif_export_catalog('pg_catalog.{name}'::regclass)) "
                 f"TO {literal(work / name)} WITH (FORMAT binary);"
             )
+        # Stock installs selectable sets under bare names and include files as *.txt.
+        zone_dir = pg_config_path(base, "--sharedir") / "timezonesets"
+        sets = sorted(p.name for p in zone_dir.iterdir() if p.is_file() and p.name.isalpha())
+        sql.append(
+            f"CREATE FUNCTION pgwhatif_export_abbrevs(text) RETURNS bytea AS {literal(module)}, "
+            "'pgwhatif_export_abbrevs' LANGUAGE C STRICT;"
+        )
+        for name in sets:
+            sql.append(
+                f"COPY (SELECT pgwhatif_export_abbrevs({literal(name)})) "
+                f"TO {literal(work / name)} WITH (FORMAT binary);"
+            )
         run = subprocess.run(
             [base / "reference/bin/postgres", "--single", "-D", data, "postgres"],
             input="\n".join(sql) + "\n",
@@ -92,7 +100,9 @@ def generate(base: Path, output: Path):
         with output.open("w") as out:
             print("/* Generated from the pinned release's built-in catalog. */", file=out)
             print("static const unsigned char builtin_catalog[] =", file=out)
-            for name in CATALOGS:
+            for name in (*CATALOGS, *sets):
+                if name in sets:
+                    print(f";\nstatic const unsigned char abbrevs_{name}[] =", file=out)
                 packet = (work / name).read_bytes()
                 # COPY BINARY header, one bytea field, end-of-copy marker.
                 if packet[:19] != b"PGCOPY\n\xff\r\n\0" + bytes(8) or packet[19:21] != b"\0\1":
@@ -106,3 +116,10 @@ def generate(base: Path, output: Path):
                         '"' + "".join(f"\\{b:03o}" for b in blob[offset : offset + 48]) + '"\n'
                     )
             print(";", file=out)
+            print(
+                "static const struct { const char *name; const unsigned char *data; size_t size; } abbreviation_sets[] = {",
+                file=out,
+            )
+            for name in sets:
+                print(f'    {{"{name}", abbrevs_{name}, sizeof(abbrevs_{name}) - 1}},', file=out)
+            print("};", file=out)

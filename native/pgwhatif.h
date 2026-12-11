@@ -6,6 +6,8 @@
 #include "utils/jsonb.h"
 #include "utils/relcache.h"
 
+extern int pgwhatif_enter_query_block(void);
+extern void pgwhatif_leave_query_block(int previous);
 extern IndexStmt *pgwhatif_constraint_index(RangeVar *relation, Constraint *constraint,
                                             const char *sql);
 /* Metadata produced by the selected major's DefineIndex at its index_create boundary. */
@@ -50,6 +52,14 @@ extern Oid pgwhatif_store_index(Oid heap, const IndexStmt *stmt, PgwhatifIndexDe
 extern void pgwhatif_link_index(Relation child, Oid parent);
 extern bool pgwhatif_index_attached(Oid id);
 extern Oid pgwhatif_define_index(Oid table_id, IndexStmt *stmt);
+/* PG14–15 have no EXPLAIN GENERIC_PLAN flag. Their pruning backport uses
+ * the next free executor flag bit to leave external parameters unbound. */
+#if PG_VERSION_NUM < 160000
+#define EXEC_FLAG_EXPLAIN_GENERIC 0x0040
+#endif
+struct QueryDesc;
+extern PlanState *pgwhatif_init_plan_tree(struct QueryDesc *queryDesc, int eflags);
+extern TupleTableSlot *pgwhatif_deny_tuple_fetch(PlanState *state);
 extern double pgwhatif_finite_estimate(double value);
 extern int pgwhatif_tree_height(Relation rel);
 extern void pgwhatif_path(RelOptInfo *rel, Path *path, const char *decision);

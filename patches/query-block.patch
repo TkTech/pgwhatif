@@ -1,0 +1,14 @@
+--- a/src/backend/optimizer/plan/planner.c
++++ b/src/backend/optimizer/plan/planner.c
+@@ -16,2 +16,3 @@
+ #include "postgres.h"
++#include "pgwhatif.h"
+ 
+@@ -795,2 +796,3 @@
+ 
++	int previous_block = pgwhatif_enter_query_block();
+ 	/* Create a PlannerInfo data structure for this subquery */
+@@ -1390,2 +1392,3 @@
+ 	set_cheapest(final_rel);
++	pgwhatif_leave_query_block(previous_block);
+ 

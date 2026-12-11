@@ -40,6 +40,7 @@ def pack(assets, output):
             "type": "module",
             "exports": {
                 ".": "./runtime.mjs",
+                "./settings.json": "./settings.json",
                 "./worker.mjs": "./worker.mjs",
                 "./package.json": "./package.json",
             },
@@ -51,10 +52,12 @@ def pack(assets, output):
             if (assets / name).read_bytes() != content:
                 raise ValueError(f"Rebuild {assets / name} from this checkout")
             shutil.copyfile(assets / name, package / name)
+        settings = {}
         for release in json.loads((ROOT / "pgwhatif/versions.json").read_text()):
             major = release.split(".")[0]
             if json.loads((assets / major / "manifest.json").read_text()) != manifest(release):
                 raise ValueError(f"Rebuild the PostgreSQL {release} web engine from this checkout")
+            settings[major] = json.loads((assets / major / "settings.json").read_text())
             (package / major).mkdir()
             for name in (
                 "engine.mjs",
@@ -64,6 +67,7 @@ def pack(assets, output):
                 "POSTGRES-LICENSE",
             ):
                 shutil.copyfile(assets / major / name, package / major / name)
+        (package / "settings.json").write_text(json.dumps(settings) + "\n")
         subprocess.run(
             ["npm", "pack", "--ignore-scripts", "--pack-destination", output.resolve()],
             cwd=package,

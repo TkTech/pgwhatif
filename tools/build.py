@@ -17,21 +17,17 @@ import urllib.request
 from pathlib import Path
 
 from catalog_image import generate as catalog_image
-from catalog_image import pg_config_path
 from extraction import PUBLIC_ABI, audit_native, extract
 from fmgr import fmgr_table
 from overlay import ROOT, overlay
 from planner_settings import generate as planner_settings
-from provenance import build_directory, manifest, native_manifest
+from provenance import manifest, native_manifest
+from snapshot_fields import generate as snapshot_fields
+from stock import JOBS, configure, pg_config_path, reference, run
 from web_assets import web_assets
 
 VERSIONS = json.loads((ROOT / "pgwhatif/versions.json").read_text())
 BUILD = ROOT / ".build"
-JOBS = min(os.cpu_count() or 1, 12)
-
-
-def run(args, cwd, **kwargs):
-    subprocess.run(list(map(str, args)), cwd=cwd, check=True, **kwargs)
 
 
 def source_tree(version, cache):
@@ -76,24 +72,12 @@ def native_codegen_flags():
     return []
 
 
-def configure(source, build, prefix, *, wasm=False, pic=False, llvm=False):
-    if (build / "src/Makefile.global").exists():
-        return
-    build.mkdir(parents=True, exist_ok=True)
-    args = [
-        source / "configure",
-        f"--prefix={prefix}",
-        "--without-icu",
-        "--without-readline",
-        "--without-zlib",
-        "--disable-rpath",
-    ]
+def configure_engine(source, build, wasm):
+    options = []
+    flags = ["-flto"]
     if wasm:
-        # The bootstrap catalog uses the LP64 on-disk Datum representation.
-        # MEMORY64=2 preserves that ABI and lowers the final module to wasm32.
-        args = [
-            "emconfigure",
-            *args,
+        # Preserve the bootstrap catalog's LP64 Datum layout until wasm32 lowering.
+        options = [
             "--host=x86_64-pc-linux-gnu",
             "--build=x86_64-pc-linux-gnu",
             "--disable-spinlocks",
@@ -107,59 +91,20 @@ def configure(source, build, prefix, *, wasm=False, pic=False, llvm=False):
             "ac_cv_header_sys_epoll_h=no",
             "ac_cv_header_sys_signalfd_h=no",
         ]
-    if not wasm and sys.platform == "darwin":
-        # Recent SDKs declare strchrnul, first shipped in macOS 15.4. Build the
-        # upstream fallback so earlier deployment targets use the same binary.
-        args.append("ac_cv_have_decl_strchrnul=no")
-    if llvm and not wasm and sys.platform == "darwin":
-        args.append("CPPFLAGS=-D_DONT_USE_CTYPE_INLINE_")
-    if llvm and not wasm:
-        args += ["CC=clang", "AR=llvm-ar", "RANLIB=llvm-ranlib", "LDFLAGS=-fuse-ld=lld"]
-    run(
-        [
-            *args,
-            "CFLAGS=-O1 -g0 -ffunction-sections -fdata-sections"
-            + (" -fPIC" if pic else "")
-            + (" -flto" if llvm else "")
-            + (" " + " ".join(native_codegen_flags()) if llvm and not wasm else ""),
-        ],
+    else:
+        flags += ["-fPIC", *native_codegen_flags()]
+        options = ["CC=clang", "AR=llvm-ar", "RANLIB=llvm-ranlib", "LDFLAGS=-fuse-ld=lld"]
+        if sys.platform == "darwin":
+            options.append("CPPFLAGS=-D_DONT_USE_CTYPE_INLINE_")
+    configure(
+        source,
         build,
+        "/pgwhatif",
+        command=["emconfigure"] if wasm else [],
+        options=options,
+        cflags=flags,
+        native=not wasm,
     )
-
-
-def reference(source, version):
-    base = build_directory(version)
-    build, prefix, template = base / "stock", base / "reference", base / "template"
-    if not (template / "PG_VERSION").is_file():
-        configure(source, build, prefix)
-        run(["make", "-s", f"-j{JOBS}", "-C", "src", "install"], build)
-        with tempfile.TemporaryDirectory(dir=base) as tmp:
-            data = Path(tmp) / "data"
-            run(
-                [
-                    prefix / "bin/initdb",
-                    "--no-locale",
-                    "--encoding=UTF8",
-                    "-U",
-                    "postgres",
-                    "--no-sync",
-                    "-D",
-                    data,
-                ],
-                build,
-                env={
-                    **os.environ,
-                    "TZ": "UTC",
-                    "LC_ALL": "C",
-                    "LD_LIBRARY_PATH": str(prefix / "lib"),
-                },
-            )
-            data.rename(template)
-    # Stock comparisons read the B-tree fast-root level through pageinspect.
-    if not (pg_config_path(base, "--sharedir") / "extension/pageinspect.control").is_file():
-        configure(source, build, prefix)
-        run(["make", "-s", f"-j{JOBS}", "-C", "contrib/pageinspect", "install"], build)
-    return base
 
 
 def publish(source, destination):
@@ -174,17 +119,44 @@ def publish(source, destination):
         pending.unlink(missing_ok=True)
 
 
+def timezone_image(base, directory):
+    """Embed the TZif files built by this PostgreSQL release's zic."""
+    root = pg_config_path(base, "--sharedir") / "timezone"
+    payloads = {}
+    entries = []
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        data = path.read_bytes()
+        index = payloads.setdefault(data, len(payloads))
+        entries.append(f'{{"{path.relative_to(root).as_posix()}", zone_{index}, {len(data)}}}')
+    if not entries:
+        raise ValueError(f"No compiled timezone files in {root}")
+    with (directory / "timezone_data.inc").open("w") as output:
+        for data, index in payloads.items():
+            print(f"static const unsigned char zone_{index}[] = {{", file=output)
+            for i in range(0, len(data), 32):
+                print(",".join(map(str, data[i : i + 32])) + ",", file=output)
+            print("};", file=output)
+        print("static const Zone zones[] = {", ",\n".join(entries), "};", file=output)
+
+
 def engine(source, base, out, target):
     wasm = target == "web"
     build = base / ("wasm-ir" if wasm else "llvm")
     if platform.architecture()[0] != "64bit" or os.sys.byteorder != "little":
         raise RuntimeError("Catalog generation requires little-endian LP64.")
-    configure(source, build, "/pgwhatif", wasm=wasm, pic=not wasm, llvm=True)
+    configure_engine(source, build, wasm)
     make(build, "backend", "generated-headers")
     make(build, "common", "all", enable_rpath="no")
     make(build, "port", "all", enable_rpath="no")
     major = int(base.name.split(".")[0])
     overlay(source, build, major)
+    make(
+        build,
+        "timezone",
+        "objfiles.txt",
+        enable_rpath="no",
+        CUSTOM_COPT=f"-DPGWHATIF_STANDALONE -I{source / 'src/timezone'}",
+    )
     backend = build / "src/backend"
     make(build, "backend", "objfiles.txt", enable_rpath="no", CUSTOM_COPT="-DPGWHATIF_STANDALONE")
     driver = ["emcc", "-sMEMORY64=2"] if wasm else ["clang", *native_codegen_flags()]
@@ -195,8 +167,11 @@ def engine(source, base, out, target):
     )
     stage = build / "planner"
     stage.mkdir(exist_ok=True)
+    snapshot_fields(stage / "snapshot_fields.inc")
+    timezone_image(base, stage)
     catalog_image(base, stage / "catalog_image.inc")
-    planner_settings(source, base, stage / "planner_settings.inc")
+    metadata = planner_settings(source, base, stage / "planner_settings.inc")
+    (stage / "settings.json").write_text(json.dumps(metadata, indent=2) + "\n")
     fmgr = stage / "fmgrtab.c"
     dispatch = backend / "utils/fmgrtab.c"
     if not dispatch.exists():
@@ -316,6 +291,7 @@ def engine(source, base, out, target):
         )
         audit_native(library)
         publish(library, out / library.name)
+    publish(stage / "settings.json", out / "settings.json")
     report = stage / "cut-symbols.txt"
     report.write_text("".join(name + "\n" for name in cut_symbols))
     publish(report, out / report.name)
@@ -328,6 +304,8 @@ def lint_c(source: Path, base: Path):
     server_headers = pg_config_path(base, "--includedir-server")
     with tempfile.TemporaryDirectory(dir=base) as directory:
         generated = Path(directory)
+        snapshot_fields(generated / "snapshot_fields.inc")
+        timezone_image(base, generated)
         catalog_image(base, generated / "catalog_image.inc")
         planner_settings(source, base, generated / "planner_settings.inc")
         sources = sorted((ROOT / "native").glob("*.c"))

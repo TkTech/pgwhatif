@@ -44,3 +44,8 @@ INSERT INTO correlated SELECT i % 100, i % 100 FROM generate_series(1, 10000) AS
 CREATE STATISTICS correlated_stats (dependencies, ndistinct) ON a, b FROM correlated;
 
 VACUUM ANALYZE correlated;
+
+CREATE TABLE indexed_measurements (k integer);
+INSERT INTO indexed_measurements SELECT generate_series(1, 10000);
+CREATE INDEX by_bucket ON indexed_measurements ((k % 10));
+VACUUM ANALYZE indexed_measurements;

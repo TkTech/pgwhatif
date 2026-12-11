@@ -1,0 +1,10 @@
+--- a/src/backend/utils/adt/datetime.c
++++ b/src/backend/utils/adt/datetime.c
+@@ -3097,4 +3097,7 @@
+ 	const datetkn *tp;
+ 
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_check_zone_token(lowtoken, true);
++#endif
+ 	tp = abbrevcache[field];
+ 	/* use strncmp so that we match truncated tokens */

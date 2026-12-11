@@ -1,0 +1,11 @@
+--- a/src/backend/executor/nodeBitmapHeapscan.c
++++ b/src/backend/executor/nodeBitmapHeapscan.c
+@@ -815,4 +815,8 @@
+ 	scanstate->ss.ss_currentRelation = currentRelation;
+ 
++	/* Later majors defer this scan until the first tuple request. */
++	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
++		return scanstate;
++
+ 	scanstate->ss.ss_currentScanDesc = table_beginscan_bm(currentRelation,
+ 														  estate->es_snapshot,

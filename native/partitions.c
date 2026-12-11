@@ -61,10 +61,6 @@ void pgwhatif_partition_key(Relation rel, JsonbContainer *spec)
     if (!strategy ||
         (strcmp(strategy, "range") && strcmp(strategy, "list") && strcmp(strategy, "hash")))
         elog(ERROR, "unknown partition strategy");
-    if (pgwhatif_items(spec, "expressions") || pgwhatif_items(spec, "opclasses"))
-        elog(
-            ERROR,
-            "partition expressions and operator classes require the complete partition definition");
     StringInfoData sql;
     initStringInfo(&sql);
     appendStringInfoString(&sql, "CREATE TABLE p () PARTITION BY ");

@@ -1,0 +1,15 @@
+--- a/src/backend/executor/execPartition.c
++++ b/src/backend/executor/execPartition.c
+@@ -14,2 +14,3 @@
+ #include "postgres.h"
++#include "pgwhatif.h"
+ 
+@@ -1716,4 +1716,8 @@
+ 			pprune->present_parts = bms_copy(pinfo->present_parts);
+ 
++			/* Backport EXPLAIN GENERIC_PLAN's unbound-parameter behavior. */
++			if (estate->es_top_eflags & EXEC_FLAG_EXPLAIN_GENERIC)
++				continue;
++
+ 			/*
+ 			 * Initialize pruning contexts as needed.

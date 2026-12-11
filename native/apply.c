@@ -1,6 +1,7 @@
 /* Edit snapshot documents with the selected major's parser. Keep captured metadata
  * verbatim. Catalog loading and index validation use the same routines as plan(). */
 #include "postgres.h"
+#include "timezone_input.h"
 #include "optimizer/optimizer.h"
 #include <limits.h>
 #include "catalog/namespace.h"
@@ -198,22 +199,22 @@ static JsonbValue *string_list(List *names)
     return array(values);
 }
 
-/* Serialize unnamed and inherited indexes from their resolved catalog entries. */
-void pgwhatif_record_index(const IndexStmt *stmt, Oid oid, const char *sql,
-                           const char *parent_schema, const char *parent_index)
+void pgwhatif_record_index(const IndexStmt *stmt, Oid oid, const char *parent_schema,
+                           const char *parent_index)
 {
     Relation index = pgwhatif_model_open(oid, false);
     Relation heap = pgwhatif_model_open(index->rd_index->indrelid, false);
     EditTable *entry =
         table(get_namespace_name(RelationGetNamespace(heap)), RelationGetRelationName(heap), false);
     char *lineage = "";
-    if (!sql) {
-        if (stmt->isconstraint) {
-            Oid constraint = get_relation_idx_constraint_oid(index->rd_index->indrelid, oid);
-            sql = pg_get_constraintdef_command(constraint);
-        } else
-            sql = pg_get_indexdef_string(oid);
-    }
+    char *sql;
+    SnapshotDisplay display = pgwhatif_begin_display(true);
+    if (stmt->isconstraint) {
+        Oid constraint = get_relation_idx_constraint_oid(index->rd_index->indrelid, oid);
+        sql = pg_get_constraintdef_command(constraint);
+    } else
+        sql = pg_get_indexdef_string(oid);
+    pgwhatif_end_display(display);
     if (parent_index) {
         lineage = psprintf(",\"parent_index\":%s,\"parent_schema\":%s", quoted(parent_index),
                            quoted(parent_schema));
@@ -320,36 +321,50 @@ static JsonbValue *partition_key(PartitionSpec *part)
                                   string_list(names)));
 }
 
-static JsonbContainer *defined_table;
-static List *defined_columns;
-static List *defined_checks;
-static Relation defined_relation;
-static List *parent_columns;
-static CreateStmt *table_statement;
+typedef struct CreateTableState {
+    JsonbContainer *table;
+    List *columns;
+    List *checks;
+    Relation relation;
+    List *parent_columns;
+    CreateStmt *statement;
+} CreateTableState;
+
+/* PostgreSQL's DefineRelation callbacks run synchronously in the current request. */
+static CreateTableState *current_create;
+
+/* Snapshot expressions must survive a subsequent session changing DateStyle. */
+static char *snapshot_expression(Node *expr, List *context)
+{
+    SnapshotDisplay display = pgwhatif_begin_display(true);
+    char *sql = deparse_expression(expr, context, false, false);
+    pgwhatif_end_display(display);
+    return sql;
+}
 
 void pgwhatif_table_constraints(List *constraints)
 {
-    if (!defined_relation || !constraints)
+    if (!current_create || !current_create->relation || !constraints)
         return;
-    List *context =
-        deparse_context_for(RelationGetRelationName(defined_relation), defined_relation->rd_id);
+    List *context = deparse_context_for(RelationGetRelationName(current_create->relation),
+                                        current_create->relation->rd_id);
     ListCell *lc;
     foreach (lc, constraints) {
         CookedConstraint *c = lfirst(lc);
-        char *sql = deparse_expression(c->expr, context, false, false);
+        char *sql = snapshot_expression(c->expr, context);
         if (c->contype == CONSTR_DEFAULT) {
-            pgwhatif_store_default(defined_relation, c->attnum, c->expr);
-            ListCell *cell = list_nth_cell(defined_columns, c->attnum - 1);
-            Form_pg_attribute attr = TupleDescAttr(defined_relation->rd_att, c->attnum - 1);
+            pgwhatif_store_default(current_create->relation, c->attnum, c->expr);
+            ListCell *cell = list_nth_cell(current_create->columns, c->attnum - 1);
+            Form_pg_attribute attr = TupleDescAttr(current_create->relation->rd_att, c->attnum - 1);
             lfirst(cell) =
                 document(set_string(pgwhatif_object(lfirst(cell)),
                                     attr->attgenerated ? "generation_expr" : "default_expr", sql));
         } else if (c->contype == CONSTR_CHECK) {
-            pgwhatif_store_check(defined_relation, c->name, c->expr, c->is_no_inherit);
+            pgwhatif_store_check(current_create->relation, c->name, c->expr, c->is_no_inherit);
             JsonbContainer *check = json(
                 psprintf("{\"expression\":%s,\"name\":%s,\"validated\":true,\"no_inherit\":%s}",
                          quoted(sql), quoted(c->name), c->is_no_inherit ? "true" : "false"));
-            defined_checks = lappend(defined_checks, document(check));
+            current_create->checks = lappend(current_create->checks, document(check));
         } else
             elog(ERROR, "unexpected cooked table constraint");
     }
@@ -365,10 +380,11 @@ Oid pgwhatif_table_definition(TupleDesc attrs, Oid access_method, Datum options,
             psprintf("{\"name\":%s,\"type\":%s,\"nullable\":%s}", quoted(NameStr(attr->attname)),
                      quoted(format_type_with_typemod(attr->atttypid, attr->atttypmod)),
                      attr->attnotnull ? "false" : "true"));
-        ColumnDef *column = list_nth_node(ColumnDef, table_statement->tableElts, i);
+        ColumnDef *column = list_nth_node(ColumnDef, current_create->statement->tableElts, i);
         if (column->identitySequence) {
             if (column->identitySequence->schemaname &&
-                strcmp(column->identitySequence->schemaname, table_statement->relation->schemaname))
+                strcmp(column->identitySequence->schemaname,
+                       current_create->statement->relation->schemaname))
                 elog(ERROR, "owned sequence must be in the same schema as its table");
             col = set_string(col, "owned_sequence", column->identitySequence->relname);
         }
@@ -378,14 +394,14 @@ Oid pgwhatif_table_definition(TupleDesc attrs, Oid access_method, Datum options,
             col = set_string(col, "generated", attr->attgenerated == 's' ? "stored" : "virtual");
         if (attr->attcollation != get_typcollation(attr->atttypid))
             col = set_string(col, "collation", get_collation_name(attr->attcollation));
-        if (parent_columns &&
-            !list_nth_node(ColumnDef, table_statement->tableElts, i)->raw_default) {
-            JsonbContainer *parent = pgwhatif_object(list_nth(parent_columns, i));
+        if (current_create->parent_columns &&
+            !list_nth_node(ColumnDef, current_create->statement->tableElts, i)->raw_default) {
+            JsonbContainer *parent = pgwhatif_object(list_nth(current_create->parent_columns, i));
             JsonbValue *value = pgwhatif_field(parent, "default_expr");
             if (value)
                 col = replace_field(col, "default_expr", value);
         }
-        defined_columns = lappend(defined_columns, document(col));
+        current_create->columns = lappend(current_create->columns, document(col));
     }
     if (options) {
         Datum *values;
@@ -395,28 +411,30 @@ Oid pgwhatif_table_definition(TupleDesc attrs, Oid access_method, Datum options,
                           NULL, &count);
         for (int i = 0; i < count; i++)
             names = lappend(names, makeString(TextDatumGetCString(values[i])));
-        defined_table = replace_field(defined_table, "reloptions", string_list(names));
+        current_create->table =
+            replace_field(current_create->table, "reloptions", string_list(names));
     }
-    add_table(document(defined_table));
-    defined_relation = pgwhatif_create_table(
-        replace_field(defined_table, "columns", array(defined_columns)), true);
+    add_table(document(current_create->table));
+    current_create->relation = pgwhatif_create_table(
+        replace_field(current_create->table, "columns", array(current_create->columns)), true);
     pgwhatif_table_constraints(inherited);
-    if (parent_columns) {
+    if (current_create->parent_columns) {
         int i = 0;
         ListCell *lc;
-        foreach (lc, defined_columns) {
+        foreach (lc, current_create->columns) {
             i++;
             JsonbValue *value = pgwhatif_field(pgwhatif_object(lfirst(lc)), "default_expr");
-            if (value &&
-                !list_nth_node(ColumnDef, table_statement->tableElts, i - 1)->cooked_default)
-                pgwhatif_remember_default(defined_relation, i, pgwhatif_string_value(value));
+            if (value && !list_nth_node(ColumnDef, current_create->statement->tableElts, i - 1)
+                              ->cooked_default)
+                pgwhatif_remember_default(current_create->relation, i,
+                                          pgwhatif_string_value(value));
         }
     }
-    return defined_relation->rd_id;
+    return current_create->relation->rd_id;
 }
 
 static JsonbContainer *create_table(CreateStmt *stmt, const char *sql, List **after,
-                                    List **foreign_keys)
+                                    List **foreign_keys, CreateTableState *created)
 {
     RangeVar *r = stmt->relation;
     const char *schema = edit_schema(r);
@@ -536,7 +554,6 @@ static JsonbContainer *create_table(CreateStmt *stmt, const char *sql, List **af
     if (stmt->partspec) {
         obj = replace_field(obj, "partition_by", partition_key(stmt->partspec));
     }
-    parent_columns = NIL;
     if (stmt->partbound) {
         if (list_length(stmt->inhRelations) != 1)
             elog(ERROR, "a partition requires one parent table");
@@ -548,19 +565,21 @@ static JsonbContainer *create_table(CreateStmt *stmt, const char *sql, List **af
             elog(ERROR, "partition attachment requires complete inherited constraint metadata");
         Relation parent_rel = pgwhatif_snapshot_lookup(entry->original, "schema", "name");
         pgwhatif_prepare_checks(parent_rel);
-        parent_columns = pgwhatif_items(entry->original, "columns");
+        created->parent_columns = pgwhatif_items(entry->original, "columns");
     }
-    table_statement = stmt;
-    defined_table = obj;
-    defined_checks = defined_columns = NIL;
+    created->statement = stmt;
+    created->table = obj;
+    current_create = created;
     ObjectAddress address = DefineRelation(stmt, RELKIND_RELATION, InvalidOid, NULL, sql);
     if (!OidIsValid(address.objectId))
         elog(ERROR, "PostgreSQL did not create a relation");
-    JsonbValue *key = pgwhatif_field(defined_table, "partition_by");
+    JsonbValue *key = pgwhatif_field(created->table, "partition_by");
     if (key && !pgwhatif_items(pgwhatif_object(key), "columns")) {
+        SnapshotDisplay display = pgwhatif_begin_display(true);
         Datum ddl = DirectFunctionCall1(pg_get_partkeydef, ObjectIdGetDatum(address.objectId));
-        defined_table = replace_field(
-            defined_table, "partition_by",
+        pgwhatif_end_display(display);
+        created->table = replace_field(
+            created->table, "partition_by",
             document(set_string(pgwhatif_object(key), "definition", TextDatumGetCString(ddl))));
     }
     if (stmt->partbound) {
@@ -569,11 +588,10 @@ static JsonbContainer *create_table(CreateStmt *stmt, const char *sql, List **af
         Datum bound = SysCacheGetAttr(RELOID, relation, Anum_pg_class_relpartbound, &isnull);
         if (isnull)
             elog(ERROR, "missing partition bound");
-        const char *bound_sql =
-            deparse_expression(stringToNode(TextDatumGetCString(bound)), NIL, false, false);
+        const char *bound_sql = snapshot_expression(stringToNode(TextDatumGetCString(bound)), NIL);
         RangeVar *parent = linitial_node(RangeVar, stmt->inhRelations);
-        defined_table =
-            replace_field(defined_table, "partition_parent",
+        created->table =
+            replace_field(created->table, "partition_parent",
                           document(json(psprintf("{\"schema\":%s,\"name\":%s,\"bounds\":%s}",
                                                  quoted(edit_schema(parent)),
                                                  quoted(parent->relname), quoted(bound_sql)))));
@@ -582,7 +600,7 @@ static JsonbContainer *create_table(CreateStmt *stmt, const char *sql, List **af
 #if PG_VERSION_NUM >= 180000
     foreach (lc, RelationGetNotNullConstraints(address.objectId, true, true)) {
         CookedConstraint *nn = lfirst(lc);
-        ListCell *cell = list_nth_cell(defined_columns, nn->attnum - 1);
+        ListCell *cell = list_nth_cell(created->columns, nn->attnum - 1);
         JsonbContainer *col = set_string(pgwhatif_object(lfirst(cell)), "not_null_name", nn->name);
         JsonbValue no = {.type = jbvBool, .val.boolean = false};
         col = replace_field(col, "nullable", &no);
@@ -611,7 +629,7 @@ static JsonbContainer *create_table(CreateStmt *stmt, const char *sql, List **af
                         .contype = CONSTR_DEFAULT, .attnum = cmd->num, .expr = cmd->def};
                     pgwhatif_table_constraints(list_make1(&cooked));
                 } else if (cmd->subtype == AT_AddConstraint) {
-                    AddRelationNewConstraints(defined_relation, NIL, list_make1(cmd->def), true,
+                    AddRelationNewConstraints(created->relation, NIL, list_make1(cmd->def), true,
                                               true, true, sql);
                 } else
                     elog(ERROR, "unsupported generated LIKE alteration");
@@ -619,9 +637,10 @@ static JsonbContainer *create_table(CreateStmt *stmt, const char *sql, List **af
         }
     }
     SetUserIdAndSecContext(caller, context);
-    if (defined_checks)
-        defined_table = replace_field(defined_table, "checks", array(defined_checks));
-    return replace_field(defined_table, "columns", array(defined_columns));
+    if (created->checks)
+        created->table = replace_field(created->table, "checks", array(created->checks));
+    current_create = NULL;
+    return replace_field(created->table, "columns", array(created->columns));
 }
 
 static bool altering_index;
@@ -774,15 +793,8 @@ char *pgwhatif_apply(JsonbContainer *snap, const char *sql)
         snap = json("{}");
     pgwhatif_number(snap, "version", PG_VERSION_NUM / 10000, PG_VERSION_NUM / 10000,
                     PG_VERSION_NUM / 10000);
-    List *path = pgwhatif_items(snap, "search_path");
-    JsonbValue *options = pgwhatif_field(snap, "settings");
-    if (path)
-        custom_path =
-            list_length(path) != 1 || strcmp(pgwhatif_string_value(linitial(path)), "public");
-    else if (options)
-        custom_path =
-            strcmp(pgwhatif_string_field(pgwhatif_object(options), "search_path", "public"),
-                   "public") != 0;
+    List *path = pgwhatif_search_path(snap);
+    custom_path = list_length(path) != 1 || strcmp(linitial(path), "public");
     tables = hash_create("snapshot edits", 64, &ctl, HASH_BLOBS | HASH_ELEM);
     foreach (lc, pgwhatif_items(snap, "relations"))
         add_table(lfirst(lc));
@@ -801,19 +813,17 @@ char *pgwhatif_apply(JsonbContainer *snap, const char *sql)
             IndexStmt *idx = pgwhatif_index_statement(text);
             if (idx->if_not_exists)
                 elog(ERROR, "unsupported CREATE INDEX IF NOT EXISTS");
-            bool named = idx->idxname != NULL;
             Oid oid = pgwhatif_snapshot_index(idx, NULL, text);
-            pgwhatif_record_index(idx, oid, named ? text : NULL, NULL, NULL);
+            pgwhatif_record_index(idx, oid, NULL, NULL);
         } else if (IsA(stmt, CreateStmt)) {
             CreateStmt *create = castNode(
                 CreateStmt, linitial_node(RawStmt, raw_parser(text, RAW_PARSE_DEFAULT))->stmt);
             List *after = NIL, *fks = NIL;
-            JsonbContainer *obj = create_table(create, text, &after, &fks);
+            CreateTableState created = {0};
+            JsonbContainer *obj = create_table(create, text, &after, &fks, &created);
             EditTable *entry =
                 table(edit_schema(create->relation), create->relation->relname, false);
             entry->original = obj;
-            Relation added = defined_relation;
-            defined_relation = NULL;
             entry->changed = true;
             ListCell *cell;
             foreach (cell, after) {
@@ -830,13 +840,13 @@ char *pgwhatif_apply(JsonbContainer *snap, const char *sql)
                     elog(ERROR, "temporal keys require WITHOUT OVERLAPS catalog metadata");
 #endif
                 Oid oid = pgwhatif_snapshot_index(stmt, NULL, text);
-                pgwhatif_record_index(stmt, oid, NULL, NULL, NULL);
+                pgwhatif_record_index(stmt, oid, NULL, NULL);
             }
             List *foreign_keys = NIL;
             ListCell *fk;
             foreach (fk, fks)
-                foreign_keys =
-                    lappend(foreign_keys, foreign_key(added, lfirst_node(Constraint, fk)));
+                foreign_keys = lappend(foreign_keys,
+                                       foreign_key(created.relation, lfirst_node(Constraint, fk)));
             if (foreign_keys)
                 entry->original =
                     replace_field(entry->original, "foreign_keys", array(foreign_keys));

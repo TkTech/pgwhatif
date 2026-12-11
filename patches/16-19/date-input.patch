@@ -1,0 +1,23 @@
+--- a/src/include/utils/datetime.h
++++ b/src/include/utils/datetime.h
+@@ -313,3 +313,10 @@
+ 						  int maxfields, int *numfields);
++#ifdef PGWHATIF_STANDALONE
++#define DecodeDateTime(...) pgwhatif_decode_datetime(true, __VA_ARGS__)
++#define DecodeNaiveDateTime(...) pgwhatif_decode_datetime(false, __VA_ARGS__)
++extern int	pgwhatif_decode_datetime(bool need_offset, char **field, int *ftype, int nf,
++#else
++#define DecodeNaiveDateTime DecodeDateTime
+ extern int	DecodeDateTime(char **field, int *ftype, int nf,
++#endif
+ 						   int *dtype, struct pg_tm *tm, fsec_t *fsec, int *tzp,
+--- a/src/backend/utils/adt/datetime.c
++++ b/src/backend/utils/adt/datetime.c
+@@ -999,3 +999,7 @@
+ int
++#ifdef PGWHATIF_STANDALONE
++pgwhatif_decode_datetime(bool need_offset, char **field, int *ftype, int nf,
++#else
+ DecodeDateTime(char **field, int *ftype, int nf,
++#endif
+ 			   int *dtype, struct pg_tm *tm, fsec_t *fsec, int *tzp,

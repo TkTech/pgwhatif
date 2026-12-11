@@ -1,6 +1,7 @@
 /* Snapshot objects are catalog tuples and planner relation descriptors.
  * Each request owns its overlay and discards it in one context reset. */
 #include "postgres.h"
+#include "parser/parsetree.h"
 #include "catalog/pg_depend.h"
 #include <math.h>
 #include "access/tableam.h"
@@ -51,6 +52,8 @@ typedef struct SnapshotRelation {
     double visible;
     const char **defaults;
     JsonbContainer *check_spec;
+    List *rewrite_rules;
+    bytea *tablespace_options;
     bool referenced_by_fk;
     bool attached_index;
     bool use_catalog_density;
@@ -114,7 +117,14 @@ static void estimate_heap(Relation rel, int32 *widths, BlockNumber *pages, doubl
                                        BLCKSZ - SizeOfPageHeaderData);
 }
 
+/* Match heapam_slot_callbacks when upstream initializes an EXPLAIN scan slot. */
+static const TupleTableSlotOps *heap_slot_callbacks(Relation relation)
+{
+    return &TTSOpsBufferHeapTuple;
+}
+
 static const TableAmRoutine planner_heap = {
+    .slot_callbacks = heap_slot_callbacks,
     .relation_estimate_size = estimate_heap,
     .type = T_TableAmRoutine,
 };
@@ -179,6 +189,65 @@ static SnapshotRelation *relation_entry(Oid oid, HASHACTION action)
     return hash_search(relations, &oid, action, NULL);
 }
 
+static bytea *default_tablespace_options;
+
+static Datum option_array(JsonbContainer *spec, const char *key)
+{
+    List *options = pgwhatif_items(spec, key);
+    if (!options)
+        return (Datum)0;
+    Datum *values = palloc(sizeof(Datum) * list_length(options));
+    ListCell *lc;
+    int i = 0;
+    foreach (lc, options)
+        values[i++] = CStringGetTextDatum(pgwhatif_string_value(lfirst(lc)));
+    return PointerGetDatum(construct_array(values, i, TEXTOID, -1, false, TYPALIGN_INT));
+}
+
+static bytea *tablespace_options(JsonbContainer *spec)
+{
+    Datum options = option_array(spec, "tablespace_options");
+    return options ? tablespace_reloptions(options, true) : NULL;
+}
+
+void pgwhatif_default_tablespace(JsonbContainer *spec)
+{
+    default_tablespace_options = tablespace_options(spec);
+}
+
+void *pgwhatif_tablespace_options(Oid oid)
+{
+    SnapshotRelation *entry = OidIsValid(oid) ? relation_entry(oid, HASH_FIND) : NULL;
+    return entry ? entry->tablespace_options : default_tablespace_options;
+}
+
+bool pgwhatif_check_rewrite_rules(Node *node, void *context)
+{
+    if (!node)
+        return false;
+    if (IsA(node, Query)) {
+        Query *query = (Query *)node;
+        if (query->resultRelation) {
+            RangeTblEntry *rte = rt_fetch(query->resultRelation, query->rtable);
+            SnapshotRelation *entry = relation_entry(rte->relid, HASH_FIND);
+            const char *command = query->commandType == CMD_INSERT   ? "INSERT"
+                                  : query->commandType == CMD_UPDATE ? "UPDATE"
+                                  : query->commandType == CMD_DELETE ? "DELETE"
+                                                                     : "MERGE";
+            ListCell *lc;
+            foreach (lc, entry ? entry->rewrite_rules : NIL) {
+                const char *rule = pgwhatif_string_value(lfirst(lc));
+                if (!strcmp(rule, command) || !strcmp(command, "MERGE") ||
+                    (query->onConflict && !strcmp(rule, "UPDATE")))
+                    elog(ERROR, "cannot replay %s on %s with a %s rewrite rule", command,
+                         RelationGetRelationName(entry->relation), rule);
+            }
+        }
+        return query_tree_walker(query, pgwhatif_check_rewrite_rules, context, 0);
+    }
+    return expression_tree_walker(node, pgwhatif_check_rewrite_rules, context);
+}
+
 static Relation descriptor(Oid oid, Form_pg_class row, TupleDesc attrs)
 {
     SnapshotRelation *entry = relation_entry(oid, HASH_ENTER);
@@ -186,7 +255,8 @@ static Relation descriptor(Oid oid, Form_pg_class row, TupleDesc attrs)
     relation->rd_id = oid;
     relation->rd_rel = row;
     relation->rd_att = attrs;
-    relation->rd_tableam = &planner_heap;
+    if (RELKIND_HAS_STORAGE(row->relkind) && row->relkind != RELKIND_INDEX)
+        relation->rd_tableam = &planner_heap;
     relation->rd_isvalid = relation->rd_indexvalid = relation->rd_statvalid =
         relation->rd_fkeyvalid = true;
     /* dynahash initializes only the key of a new entry. */
@@ -266,10 +336,6 @@ Relation pgwhatif_create_table(JsonbContainer *spec, bool defining)
     double rows = pgwhatif_number(spec, "rows", -1, 0, 1e18);
     double pages = pgwhatif_number(spec, "pages", -1, 0, MaxBlockNumber);
     int i = 0;
-    if (pgwhatif_flag(spec, "row_security", false))
-        elog(ERROR, "row-level security requires policy and role context for table %s", name);
-    if (pgwhatif_items(spec, "inherits"))
-        elog(ERROR, "ordinary inheritance is unsupported for table %s", name);
     if (natts < 1 || natts > MaxHeapAttributeNumber)
         elog(ERROR, "invalid number of columns in %s", name);
     if (OidIsValid(get_relname_relid(name, nsp)))
@@ -396,6 +462,10 @@ Relation pgwhatif_create_table(JsonbContainer *spec, bool defining)
     {
         HeapTuple prototype = SearchSysCache1(TYPEOID, ObjectIdGetDatum(RECORDOID));
         FormData_pg_type type = *((Form_pg_type)GETSTRUCT(prototype));
+        Oid existing = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum(name),
+                                       ObjectIdGetDatum(nsp));
+        if (OidIsValid(existing) && !moveArrayTypeName(existing, name, nsp))
+            elog(ERROR, "cannot assign composite type %s: the type name is already in use", name);
         type.oid = next_oid++;
         namestrcpy(&type.typname, name);
         type.typnamespace = nsp;
@@ -403,23 +473,30 @@ Relation pgwhatif_create_table(JsonbContainer *spec, bool defining)
         type.typtype = TYPTYPE_COMPOSITE;
         type.typcategory = TYPCATEGORY_COMPOSITE;
         type.typrelid = row.oid;
-        type.typarray = InvalidOid;
+        type.typarray = next_oid++;
         pgwhatif_catalog_fixed(TypeRelationId, Anum_pg_type_typcollation, &type, sizeof(type));
         row.reltype = attrs->tdtypeid = type.oid;
+        HeapTuple array_prototype = SearchSysCache1(TYPEOID, ObjectIdGetDatum(RECORDARRAYOID));
+        FormData_pg_type array_type = *((Form_pg_type)GETSTRUCT(array_prototype));
+        array_type.oid = type.typarray;
+        namestrcpy(&array_type.typname, makeArrayTypeName(name, nsp));
+        array_type.typnamespace = nsp;
+        /* _record supplies array I/O, but is itself a pseudotype. */
+        array_type.typtype = TYPTYPE_BASE;
+        array_type.typcategory = TYPCATEGORY_ARRAY;
+        array_type.typelem = type.oid;
+        pgwhatif_catalog_fixed(TypeRelationId, Anum_pg_type_typcollation, &array_type,
+                               sizeof(array_type));
+        ReleaseSysCache(array_prototype);
         ReleaseSysCache(prototype);
     }
+    row.reltablespace = pgwhatif_field(spec, "tablespace_options") ? row.oid : InvalidOid;
     row.relpages = pgwhatif_number(spec, "catalog_pages", Min(pages, INT_MAX), 0, INT_MAX);
     row.reltuples = pgwhatif_number(spec, "catalog_tuples", rows, -1, 1e18);
     row.relallvisible = pgwhatif_number(spec, "all_visible_pages", 0, 0, INT_MAX);
-    List *options = pgwhatif_items(spec, "reloptions");
-    Datum reloptions = (Datum)0;
+    Datum reloptions = option_array(spec, "reloptions");
     bytea *parsed = NULL;
-    if (options) {
-        Datum *values = palloc(sizeof(Datum) * list_length(options));
-        int k = 0;
-        foreach (lc, options)
-            values[k++] = CStringGetTextDatum(pgwhatif_string_value(lfirst(lc)));
-        reloptions = PointerGetDatum(construct_array(values, k, TEXTOID, -1, false, TYPALIGN_INT));
+    if (reloptions) {
         parsed = partitioned ? partitioned_table_reloptions(reloptions, true)
                              : heap_reloptions(RELKIND_RELATION, reloptions, true);
     }
@@ -427,7 +504,9 @@ Relation pgwhatif_create_table(JsonbContainer *spec, bool defining)
                                           sizeof(row), Anum_pg_class_reloptions, reloptions);
     rel = descriptor(row.oid, (Form_pg_class)GETSTRUCT(tuple), attrs);
     rel->rd_options = parsed;
+    relation_entry(row.oid, HASH_FIND)->rewrite_rules = pgwhatif_items(spec, "rewrite_rules");
     entry = relation_entry(row.oid, HASH_FIND);
+    entry->tablespace_options = tablespace_options(spec);
     entry->rows = rows;
     entry->pages = pages;
     entry->visible = Min(row.relallvisible, pages);
@@ -642,6 +721,7 @@ Oid pgwhatif_store_index(Oid heap_oid, const IndexStmt *stmt, PgwhatifIndexDefin
     if (stmt->whereClause && !pgwhatif_field(spec, "rows"))
         pgwhatif_warning(
             psprintf("%s: partial index size uses the full table row estimate.", def.name));
+    row.reltablespace = pgwhatif_field(spec, "tablespace_options") ? row.oid : InvalidOid;
     row.relpages = Min(INT_MAX, pages);
     row.reltuples = rows;
     tuple = pgwhatif_catalog_fixed_option(RelationRelationId, Anum_pg_class_relminmxid, &row,
@@ -649,6 +729,7 @@ Oid pgwhatif_store_index(Oid heap_oid, const IndexStmt *stmt, PgwhatifIndexDefin
     attrs = def.attrs;
     index = descriptor(row.oid, (Form_pg_class)GETSTRUCT(tuple), attrs);
     entry = relation_entry(row.oid, HASH_FIND);
+    entry->tablespace_options = tablespace_options(spec);
     entry->rows = rows;
     entry->pages = pages;
     entry->referenced_by_fk = pgwhatif_flag(spec, "referenced_by_fk", false);
@@ -693,6 +774,17 @@ Oid pgwhatif_store_index(Oid heap_oid, const IndexStmt *stmt, PgwhatifIndexDefin
                 index->rd_support[i * routine->amsupport + k] =
                     get_opfamily_proc(family, type, type, k + 1);
         }
+    }
+    Bitmapset *seen = NULL;
+    foreach (lc, pgwhatif_items(spec, "expression_stats")) {
+        JsonbContainer *statistics = pgwhatif_object(lfirst(lc));
+        double key = pgwhatif_number(statistics, "position", 0, 1, nkeys);
+        int position = (int)key;
+        if (position < 1 || position != key || info->ii_IndexAttrNumbers[position - 1] != 0 ||
+            bms_is_member(position, seen))
+            elog(ERROR, "invalid expression statistics position for index %s", def.name);
+        seen = bms_add_member(seen, position);
+        column_stats(statistics, TupleDescAttr(attrs, position - 1), false);
     }
     index->rd_exclops = info->ii_ExclusionOps;
     index->rd_exclprocs = info->ii_ExclusionProcs;
@@ -746,11 +838,10 @@ Oid pgwhatif_store_index(Oid heap_oid, const IndexStmt *stmt, PgwhatifIndexDefin
             elog(ERROR, "specify hypothetical index sizes on individual partitions");
     }
     if (!OidIsValid(parent) && pgwhatif_altering_index())
-        pgwhatif_record_index(stmt, row.oid, NULL, NULL, NULL);
+        pgwhatif_record_index(stmt, row.oid, NULL, NULL);
     if (OidIsValid(parent)) {
         Relation parent_index = pgwhatif_model_open(parent, false);
-        pgwhatif_record_index(stmt, row.oid, NULL,
-                              get_namespace_name(RelationGetNamespace(parent_index)),
+        pgwhatif_record_index(stmt, row.oid, get_namespace_name(RelationGetNamespace(parent_index)),
                               RelationGetRelationName(parent_index));
         entry->attached_index = true;
     }

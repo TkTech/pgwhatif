@@ -9,7 +9,7 @@ import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NotRequired, TypedDict, cast
 
 from .catalog import (
     Check,
@@ -20,6 +20,7 @@ from .catalog import (
     ForeignKey,
     FunctionalDependency,
     Index,
+    IndexColumnStats,
     IndexDefinition,
     PartitionKey,
     PartitionParent,
@@ -29,6 +30,7 @@ from .catalog import (
 )
 from .results import (
     ComparisonEvent,
+    EstimatorColumn,
     EstimatorEvent,
     Explain,
     IndexDescription,
@@ -49,6 +51,7 @@ __all__ = [
     "Column",
     "ColumnStats",
     "ComparisonEvent",
+    "EstimatorColumn",
     "EstimatorEvent",
     "Explain",
     "DistinctCount",
@@ -56,6 +59,7 @@ __all__ = [
     "ForeignKey",
     "FunctionalDependency",
     "IndexDefinition",
+    "IndexColumnStats",
     "Index",
     "IndexDescription",
     "JSONObject",
@@ -65,6 +69,8 @@ __all__ = [
     "PathEvent",
     "PlanError",
     "PlanMode",
+    "planner_settings",
+    "PlannerSetting",
     "PlanNode",
     "PlanResult",
     "Relation",
@@ -83,6 +89,22 @@ versions = tuple(
         for release in json.loads(Path(__file__).with_name("versions.json").read_bytes())
     )
 )
+
+
+class PlannerSetting(TypedDict):
+    type: str
+    default: str
+    unit: str
+    min: NotRequired[str]
+    max: NotRequired[str]
+
+
+def planner_settings(version: int) -> dict[str, PlannerSetting]:
+    """Return the setting types, defaults, units and bounds for a supported major."""
+    if version not in versions:
+        raise ValueError(f"Unsupported PostgreSQL major {version!r}")
+    path = Path(__file__).parent / "engines" / str(version) / "settings.json"
+    return cast(dict[str, PlannerSetting], json.loads(path.read_text()))
 
 
 class PlanError(ValueError):

@@ -1,0 +1,13 @@
+--- a/src/backend/commands/variable.c
++++ b/src/backend/commands/variable.c
+@@ -358,7 +358,10 @@
+ 	/*
+ 	 * Pass back data for assign_timezone to use
+ 	 */
++#ifndef PGWHATIF_STANDALONE
++	/* The standalone caller supplies request-local storage. */
+ 	*extra = malloc(sizeof(pg_tz *));
++#endif
+ 	if (!*extra)
+ 		return false;
+ 	*((pg_tz **) *extra) = new_tz;

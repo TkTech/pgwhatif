@@ -34,7 +34,16 @@ class Column(ColumnStats):
 
 
 @dataclass(slots=True, kw_only=True)
+class IndexColumnStats(ColumnStats):
+    """Statistics for an expression key at its one-based index position."""
+
+    position: int
+
+
+@dataclass(slots=True, kw_only=True)
 class _IndexSize:
+    tablespace_options: list[str] | None = None
+    expression_stats: list[IndexColumnStats] | None = None
     valid: bool | None = None
     rows: float | None = None
     pages: int | None = None
@@ -146,6 +155,8 @@ class Relation:
     all_visible_pages: int | None = None
     catalog_tuples: float | None = None
     catalog_pages: int | None = None
+    rewrite_rules: list[str] | None = None
+    tablespace_options: list[str] | None = None
     access_method: str | None = None
     reloptions: list[str] | None = None
     indexes: list[Index | IndexDefinition] | None = None
@@ -197,6 +208,10 @@ class Snapshot:
     relations: list[Relation] = field(default_factory=list)
     version: int | None = None
     format: Literal[1] = 1
+    tablespace_options: list[str] | None = None
+    require_session_timezone: bool = False
+    require_session_intervalstyle: bool = False
+    require_session_datestyle: bool = False
     search_path: list[str] | None = None
     settings: dict[str, str] | None = None
     as_of_unix_ms: int | None = None

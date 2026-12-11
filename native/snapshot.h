@@ -1,6 +1,7 @@
 #ifndef PGWHATIF_SNAPSHOT_H
 #define PGWHATIF_SNAPSHOT_H
 #include "utils/jsonb.h"
+#include "nodes/params.h"
 #include "nodes/plannodes.h"
 #include "utils/rel.h"
 
@@ -28,6 +29,9 @@ extern void pgwhatif_extended_stats(Relation rel, JsonbContainer *obj, Oid oid);
 extern void pgwhatif_foreign_keys(JsonbContainer *spec);
 extern Relation pgwhatif_snapshot_lookup(JsonbContainer *spec, const char *schema,
                                          const char *name);
+extern void pgwhatif_default_tablespace(JsonbContainer *spec);
+extern bool pgwhatif_check_rewrite_rules(Node *node, void *context);
+extern List *pgwhatif_search_path(JsonbContainer *snapshot);
 extern void pgwhatif_settings(JsonbContainer *snapshot);
 extern Node *pgwhatif_raw_expression(const char *sql);
 extern const char *pgwhatif_expression_context(void);
@@ -42,13 +46,13 @@ extern void pgwhatif_cook_checks(Relation rel, JsonbContainer *spec);
 extern void pgwhatif_constraints(Relation rel, JsonbContainer *spec);
 extern void pgwhatif_snapshot_reset(void);
 extern Oid pgwhatif_type(const char *spec, int32 *typmod);
-extern char *pgwhatif_explain(PlannedStmt *planned);
+extern char *pgwhatif_explain(PlannedStmt *planned, ParamListInfo bindings, bool generic_params);
 extern void pgwhatif_snapshot_indexes(JsonbContainer *table);
 extern void pgwhatif_load_snapshot(JsonbContainer *snapshot);
 extern char *pgwhatif_apply(JsonbContainer *snapshot, const char *sql);
 extern char *pgwhatif_statement_error(char *message, int position);
 extern void pgwhatif_attach_index(Relation child, Relation index, Relation parent);
 extern bool pgwhatif_altering_index(void);
-extern void pgwhatif_record_index(const IndexStmt *stmt, Oid oid, const char *sql,
-                                  const char *parent_schema, const char *parent_index);
+extern void pgwhatif_record_index(const IndexStmt *stmt, Oid oid, const char *parent_schema,
+                                  const char *parent_index);
 #endif

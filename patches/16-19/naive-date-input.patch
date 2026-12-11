@@ -1,0 +1,18 @@
+--- a/src/backend/utils/adt/date.c
++++ b/src/backend/utils/adt/date.c
+@@ -126,5 +126,5 @@
+ 						  field, ftype, MAXDATEFIELDS, &nf);
+ 	if (dterr == 0)
+-		dterr = DecodeDateTime(field, ftype, nf,
++		dterr = DecodeNaiveDateTime(field, ftype, nf,
+ 							   &dtype, tm, &fsec, &tzp, &extra);
+ 	if (dterr != 0)
+--- a/src/backend/utils/adt/timestamp.c
++++ b/src/backend/utils/adt/timestamp.c
+@@ -180,5 +180,5 @@
+ 						  field, ftype, MAXDATEFIELDS, &nf);
+ 	if (dterr == 0)
+-		dterr = DecodeDateTime(field, ftype, nf,
++		dterr = DecodeNaiveDateTime(field, ftype, nf,
+ 							   &dtype, tm, &fsec, &tz, &extra);
+ 	if (dterr != 0)

@@ -1,0 +1,1 @@
+SELECT * FROM durations WHERE k = INTERVAL '-1 02:00:00';

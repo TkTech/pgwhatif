@@ -1,0 +1,10 @@
+--- a/src/backend/utils/adt/datetime.c
++++ b/src/backend/utils/adt/datetime.c
+@@ -3409,4 +3409,7 @@
+ 	lowtoken[len] = '\0';
+ 
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_check_zone_token(lowtoken, PG_VERSION_NUM < 180000);
++#endif
+ 	/*
+ 	 * We could avoid doing repeated binary searches if we cared to duplicate

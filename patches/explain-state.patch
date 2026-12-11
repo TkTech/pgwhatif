@@ -1,0 +1,46 @@
+--- a/src/backend/executor/execProcnode.c
++++ b/src/backend/executor/execProcnode.c
+@@ -72,4 +72,5 @@
+  */
+ #include "postgres.h"
++#include "pgwhatif.h"
+ 
+ #include "executor/executor.h"
+@@ -159,4 +160,8 @@
+ 	check_stack_depth();
+ 
++	pgwhatif_finite_estimate(node->startup_cost);
++	pgwhatif_finite_estimate(node->total_cost);
++	pgwhatif_finite_estimate(node->plan_rows);
++
+ 	switch (nodeTag(node))
+ 	{
+@@ -389,5 +394,6 @@
+ 	}
+ 
+-	ExecSetExecProcNode(result, result->ExecProcNode);
++	/* The standalone engine initializes nodes solely for EXPLAIN. */
++	result->ExecProcNode = result->ExecProcNodeReal = pgwhatif_deny_tuple_fetch;
+ 
+ 	/*
+--- a/src/backend/executor/execReplication.c
++++ b/src/backend/executor/execReplication.c
+@@ -589,4 +589,9 @@
+ 		return;
+ 
++#ifdef PGWHATIF_STANDALONE
++	/* Replica identity determines whether a write can be published, after planning. */
++	return;
++#endif
++
+ 	/* We only need to do checks for UPDATE and DELETE. */
+ 	if (cmd != CMD_UPDATE && cmd != CMD_DELETE)
+--- a/src/backend/executor/nodeSamplescan.c
++++ b/src/backend/executor/nodeSamplescan.c
+@@ -147,2 +147,6 @@
+ 		ExecInitExpr(tsc->repeatable, (PlanState *) scanstate);
++
++	/* The seed and the sampling method are needed only to fetch rows. */
++	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
++		return scanstate;
+ 

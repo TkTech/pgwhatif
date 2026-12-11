@@ -1,0 +1,18 @@
+--- a/src/backend/utils/adt/datetime.c
++++ b/src/backend/utils/adt/datetime.c
+@@ -4379,4 +4379,7 @@
+ EncodeDateOnly(struct pg_tm *tm, int style, char *str)
+ {
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_check_date_output(style);
++#endif
+ 	Assert(tm->tm_mon >= 1 && tm->tm_mon <= MONTHS_PER_YEAR);
+ 
+@@ -4498,4 +4501,7 @@
+ 	int			day;
+ 
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_check_date_output(style);
++#endif
+ 	Assert(tm->tm_mon >= 1 && tm->tm_mon <= MONTHS_PER_YEAR);
+ 

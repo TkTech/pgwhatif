@@ -39,7 +39,7 @@ jobs:
           path: |
             .build/linux/x86_64/*/reference
             .build/linux/x86_64/*/template
-          key: lint-postgres-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pgwhatif/versions.json', 'tools/build.py') }}
+          key: lint-postgres-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pgwhatif/versions.json', 'tools/stock.py') }}
       - run: make check-patches
       - run: make lint
       - run: uv run --locked --only-group dev bumpversion --dry-run patch
@@ -74,7 +74,7 @@ jobs:
       - run: mkdir source && tar -xf archive/*.tar.gz -C source --strip-components=1
       - &stock-key
         name: Identify the PostgreSQL build
-        run: echo "PG_STOCK_KEY=pg-$RUNNER_OS-$RUNNER_ARCH-$ImageVersion-${{ hashFiles('source/pgwhatif/versions.json', 'source/cibuildwheel.toml', 'source/tools/build.py', 'source/scripts/wheel-engines.sh') }}" >> "$GITHUB_ENV"
+        run: echo "PG_STOCK_KEY=pg-$RUNNER_OS-$RUNNER_ARCH-$ImageVersion-${{ hashFiles('source/pgwhatif/versions.json', 'source/cibuildwheel.toml', 'source/tools/stock.py', 'source/scripts/wheel-engines.sh') }}" >> "$GITHUB_ENV"
       - name: Cache PostgreSQL installations and native engines
         id: postgres
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
@@ -85,7 +85,7 @@ jobs:
             pg-build/darwin/*/*/reference
             pg-build/darwin/*/*/template
             pg-build/wheel-engines
-          key: &postgres-key ${{ env.PG_STOCK_KEY }}-${{ hashFiles('source/tools/**', 'source/native/**', 'source/include/**', 'source/patches/**', 'source/web/**', 'source/LICENSE.md') }}
+          key: &postgres-key ${{ env.PG_STOCK_KEY }}-${{ hashFiles('source/tools/**', 'source/native/**', 'source/pgwhatif/catalog.py', 'source/include/**', 'source/patches/**', 'source/web/**', 'source/LICENSE.md') }}
           restore-keys: ${{ env.PG_STOCK_KEY }}-
       - name: Prepare the build directory
         run: |

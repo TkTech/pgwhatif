@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, dataclass, field, fields
-from typing import Any, Literal, cast
+from dataclasses import KW_ONLY, asdict, dataclass, field
+from typing import Any, Literal
 
 type JSONValue = str | int | float | bool | None | list[JSONValue] | dict[str, JSONValue]
 type JSONObject = dict[str, JSONValue]
@@ -150,6 +150,7 @@ class SourceSpan:
 
 @dataclass(slots=True, kw_only=True)
 class RelationEvent:
+    query_block: int = 0
     number: int
     name: str
     kind: Literal["relation"] = "relation"
@@ -157,22 +158,34 @@ class RelationEvent:
 
 @dataclass(slots=True, kw_only=True)
 class SelectivityEvent:
+    query_block: int = 0
     fraction: float
     operator: str | None = None
     kind: Literal["selectivity"] = "selectivity"
 
 
 @dataclass(slots=True, kw_only=True)
+class EstimatorColumn:
+    equality_indexed: bool = False
+    relation_number: int
+    schema: str
+    table: str
+    name: str
+
+
+@dataclass(slots=True, kw_only=True)
 class EstimatorEvent:
+    query_block: int = 0
     fraction: float
     function: str
     operator: str
-    columns: list[str]
+    columns: list[EstimatorColumn]
     kind: Literal["estimator"] = "estimator"
 
 
 @dataclass(slots=True, kw_only=True)
 class _Path:
+    query_block: int = 0
     group: int
     path: str
     relations: list[int]
@@ -204,13 +217,20 @@ class ComparisonEvent(_Path):
 
 type TraceEvent = RelationEvent | EstimatorEvent | SelectivityEvent | PathEvent | ComparisonEvent
 
-_EVENTS: dict[str, type[TraceEvent]] = {
+_EVENTS: dict[str, type[RelationEvent | SelectivityEvent | PathEvent | ComparisonEvent]] = {
     "relation": RelationEvent,
-    "estimator": EstimatorEvent,
     "selectivity": SelectivityEvent,
     "path": PathEvent,
     "comparison": ComparisonEvent,
 }
+
+
+def _decode_event(event: dict[str, Any]) -> TraceEvent:
+    if event["kind"] == "estimator":
+        return EstimatorEvent(
+            **{**event, "columns": [EstimatorColumn(**c) for c in event["columns"]]}
+        )
+    return _EVENTS[event["kind"]](**event)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -236,7 +256,7 @@ class PlanResult:
             origin=response["origin"],
             explain=Explain._decode(response["explain"][0]),
             warnings=response["warnings"],
-            trace=[_EVENTS[event["kind"]](**event) for event in response["trace"]],
+            trace=[_decode_event(event) for event in response["trace"]],
             observed=Explain._decode(observed[0]) if observed else None,
             version=response.get("version"),
             mode=response.get("mode"),
@@ -264,8 +284,4 @@ class PlanResult:
 
 
 def _event_fields(event: TraceEvent | SourceSpan) -> JSONObject:
-    return {
-        f.name: cast(JSONValue, v)
-        for f in fields(event)
-        if (v := getattr(event, f.name)) is not None
-    }
+    return {key: value for key, value in asdict(event).items() if value is not None}

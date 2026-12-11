@@ -1,0 +1,32 @@
+--- a/src/timezone/localtime.c
++++ b/src/timezone/localtime.c
+@@ -22,2 +22,5 @@
+ #include "pgtz.h"
++#ifdef PGWHATIF_STANDALONE
++#include "timezone_input.h"
++#endif
+ 
+@@ -233,2 +236,7 @@
+ 
++#ifdef PGWHATIF_STANDALONE
++	nread = pgwhatif_read_timezone(name, canonname, up->buf, sizeof up->buf);
++	if (nread < tzheadsize)
++		return ENOENT;
++#else
+ 	fid = pg_open_tzfile(name, canonname);
+@@ -247,2 +255,3 @@
+ 		return errno;
++#endif
+ 	for (stored = 4; stored <= 8; stored *= 2)
+@@ -1362,2 +1371,5 @@
+ {
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_check_timezone(tz);
++#endif
+ 	return localsub(&tz->state, timep, &tm);
+@@ -1640,2 +1652,5 @@
+ 
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_check_timezone(tz);
++#endif
+ 	sp = &tz->state;

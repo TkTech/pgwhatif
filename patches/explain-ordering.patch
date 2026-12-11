@@ -1,0 +1,43 @@
+--- a/src/backend/executor/nodeMergeAppend.c
++++ b/src/backend/executor/nodeMergeAppend.c
+@@ -171,3 +171,6 @@
+ 	mergestate->ps.ps_ProjInfo = NULL;
++
++	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
++		return mergestate;
+ 
+ 	/*
+--- a/src/backend/executor/nodeSetOp.c
++++ b/src/backend/executor/nodeSetOp.c
+@@ -630,3 +630,6 @@
+ 	setopstate->ps.ps_ProjInfo = NULL;
++
++	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
++		return setopstate;
+ 
+ 	/*
+--- a/src/backend/executor/nodeGatherMerge.c
++++ b/src/backend/executor/nodeGatherMerge.c
+@@ -140,4 +140,7 @@
+ 	 * initialize sort-key information
+ 	 */
++	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
++		return gm_state;
++
+ 	if (node->numCols)
+ 	{
+--- a/src/backend/executor/nodeMergejoin.c
++++ b/src/backend/executor/nodeMergejoin.c
+@@ -210,2 +210,7 @@
+ 		clause->rexpr = ExecInitExpr((Expr *) lsecond(qual->args), parent);
++		iClause++;
++
++		/* SubPlans live in the key expressions. Comparators only consume tuples. */
++		if (parent->state->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY)
++			continue;
+ 
+@@ -258,4 +263,2 @@
+ 		}
+-
+-		iClause++;
+ 	}

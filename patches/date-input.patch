@@ -1,0 +1,31 @@
+--- a/src/backend/utils/adt/datetime.c
++++ b/src/backend/utils/adt/datetime.c
+@@ -15,2 +15,5 @@
+ #include "postgres.h"
++#ifdef PGWHATIF_STANDALONE
++#include "timezone_input.h"
++#endif
+ 
+@@ -1585,3 +1588,8 @@
+ 
++#ifdef PGWHATIF_STANDALONE
++			/* DATE and TIMESTAMP discard the implicit UTC offset. */
++			if (!need_offset)
++				return 0;
++#endif
+ 			*tzp = DetermineTimeZoneOffset(tm, session_timezone);
+ 		}
+@@ -2857,2 +2863,6 @@
+ 			 */
++#ifdef PGWHATIF_STANDALONE
++			if (flen < 3)
++				pgwhatif_require_date_order();
++#endif
+ 			if (flen >= 3 || DateOrder == DATEORDER_YMD)
+@@ -2890,2 +2900,6 @@
+ 				 */
++#ifdef PGWHATIF_STANDALONE
++				if (flen < 3)
++					pgwhatif_require_date_order();
++#endif
+ 				if (flen >= 3 || DateOrder == DATEORDER_YMD)

@@ -8,7 +8,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from provenance import build_directory
+from stock import build_directory
 
 DATA = Path(__file__).parent / "data" / "reference"
 QUERIES = {
@@ -93,27 +93,39 @@ def stock_server(release: str):
             )
 
 
-def stock_plan(server, query, *, settings=None, database="postgres"):
-    setup = [f"SET {name} = '{value}';" for name, value in (settings or {}).items()]
-    result = server(
-        "\n".join([*setup, "EXPLAIN (VERBOSE, FORMAT JSON) " + query]), database=database
-    )
+def stock_plan(server, query, *, settings=None, database="postgres", generic=False):
+    def literal(value):
+        return "'" + value.replace("'", "''") + "'"
+
+    setup = [
+        f"SELECT set_config({literal(name)}, {literal(value)}, false) AS setting \\gset"
+        for name, value in (settings or {}).items()
+    ]
+    explain = "EXPLAIN (VERBOSE, FORMAT JSON" + (", GENERIC_PLAN" if generic else "") + ") "
+    result = server("\n".join([*setup, explain + query]), database=database)
     return json.loads(result)[0]["Plan"]
 
 
 def stock_explain(server, query, *, setup=""):
-    # PostgreSQL infers parameter types. Bind NULL for each parameter to
-    # inspect its generic plan without inventing representative values.
+    # GENERIC_PLAN leaves parameters unbound. Older servers can only EXPLAIN
+    # EXECUTE, which may prune partitions using the supplied NULL values.
     result = server(rf"""
         BEGIN;
         SET LOCAL plan_cache_mode = force_generic_plan;
         {setup}
         PREPARE probe AS {query};
+        SELECT current_setting('server_version_num')::int >= 160000
+               AND cardinality(parameter_types) > 0 AS unbound
+        FROM pg_prepared_statements WHERE name = 'probe' \gset
+        \if :unbound
+        EXPLAIN (VERBOSE, FORMAT JSON, GENERIC_PLAN) {query};
+        \else
         SELECT 'EXPLAIN (VERBOSE, FORMAT JSON) EXECUTE probe' ||
                coalesce('(' || string_agg('NULL', ',') || ')', '')
         FROM pg_prepared_statements, unnest(parameter_types)
         WHERE name = 'probe'
         \gexec
+        \endif
         ROLLBACK;
     """)
     return json.loads(result)

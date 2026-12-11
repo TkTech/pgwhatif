@@ -26,6 +26,15 @@ SELECT json_build_object(
         SELECT json_agg(json_build_object(
             'name', idx.relname,
             'definition', pg_get_indexdef(idx.oid),
+            'expression_stats', (
+                SELECT json_agg(json_build_object(
+                    'position', a.attnum, 'n_distinct', s.n_distinct, 'avg_width', s.avg_width,
+                    'null_frac', s.null_frac, 'correlation', s.correlation
+                ) ORDER BY a.attnum)
+                FROM pg_attribute a JOIN pg_stats s ON s.schemaname = n.nspname
+                    AND s.tablename = idx.relname AND s.attname = a.attname AND NOT s.inherited
+                WHERE a.attrelid = idx.oid AND a.attnum > 0 AND i.indkey[a.attnum - 1] = 0
+            ),
             'primary', i.indisprimary,
             'immediate', i.indimmediate,
             'rows', nullif(idx.reltuples, -1),

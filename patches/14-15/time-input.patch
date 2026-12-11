@@ -1,0 +1,36 @@
+--- a/src/include/utils/datetime.h
++++ b/src/include/utils/datetime.h
+@@ -297,5 +297,12 @@
+ 						   struct pg_tm *tm, fsec_t *fsec, int *tzp);
+ extern int	DecodeTimezone(char *str, int *tzp);
++#ifdef PGWHATIF_STANDALONE
++#define DecodeTimeOnly(...) pgwhatif_decode_time(true, __VA_ARGS__)
++#define DecodeNaiveTime(...) pgwhatif_decode_time(false, __VA_ARGS__)
++extern int	pgwhatif_decode_time(bool need_offset, char **field, int *ftype,
++#else
++#define DecodeNaiveTime DecodeTimeOnly
+ extern int	DecodeTimeOnly(char **field, int *ftype,
++#endif
+ 						   int nf, int *dtype,
+ 						   struct pg_tm *tm, fsec_t *fsec, int *tzp);
+--- a/src/backend/utils/adt/datetime.c
++++ b/src/backend/utils/adt/datetime.c
+@@ -1752,5 +1752,9 @@
+  */
+ int
++#ifdef PGWHATIF_STANDALONE
++pgwhatif_decode_time(bool need_offset, char **field, int *ftype, int nf,
++#else
+ DecodeTimeOnly(char **field, int *ftype, int nf,
++#endif
+ 			   int *dtype, struct pg_tm *tm, fsec_t *fsec, int *tzp)
+ {
+--- a/src/backend/utils/adt/date.c
++++ b/src/backend/utils/adt/date.c
+@@ -1399,5 +1399,5 @@
+ 						  field, ftype, MAXDATEFIELDS, &nf);
+ 	if (dterr == 0)
+-		dterr = DecodeTimeOnly(field, ftype, nf, &dtype, tm, &fsec, &tz);
++		dterr = DecodeNaiveTime(field, ftype, nf, &dtype, tm, &fsec, &tz);
+ 	if (dterr != 0)
+ 		DateTimeParseError(dterr, str, "time");

@@ -1,5 +1,7 @@
 /* Import PostgreSQL's text and JSON EXPLAIN output without running a planner. */
 #include "postgres.h"
+#include "parser/scanner.h"
+#include "common/keywords.h"
 #include <ctype.h>
 #include "common/jsonapi.h"
 #include "lib/stringinfo.h"
@@ -45,6 +47,37 @@ static char *identifier(char **cursor)
     return name.data;
 }
 
+/* Text EXPLAIN separates keys with commas. PostgreSQL's lexer skips quoted
+ * commas; parentheses and array subscripts can contain their own lists. */
+static void expression_list(StringInfo out, const char *text)
+{
+    core_yy_extra_type extra;
+    core_yyscan_t scanner = scanner_init(text, &extra, &ScanKeywords, ScanKeywordTokens);
+    core_YYSTYPE value;
+    int token, pos, depth = 0, start = 0;
+    appendStringInfoChar(out, '[');
+    do {
+        token = core_yylex(&value, &pos, scanner);
+        if (token == '(' || token == '[')
+            depth++;
+        else if (token == ')' || token == ']')
+            depth--;
+        if (!token || (token == ',' && depth == 0)) {
+            int end = token ? pos : strlen(text);
+            if (start)
+                appendStringInfoChar(out, ',');
+            while (start < end && text[start] == ' ')
+                start++;
+            while (end > start && text[end - 1] == ' ')
+                end--;
+            escape_json(out, pnstrdup(text + start, end - start));
+            start = pos + 1;
+        }
+    } while (token);
+    scanner_finish(scanner);
+    appendStringInfoChar(out, ']');
+}
+
 /* Text EXPLAIN places identifiers in the node heading. Preserve the original
  * heading if it does not follow a core scan's grammar. */
 static void render_heading(StringInfo out, char *heading)
@@ -52,7 +85,44 @@ static void render_heading(StringInfo out, char *heading)
     static const char *const types[] = {"Seq Scan",         "Index Scan",        "Index Only Scan",
                                         "Bitmap Heap Scan", "Bitmap Index Scan", "CTE Scan"};
     bool parallel = strncmp(heading, "Parallel ", 9) == 0;
+    const char *mode = "Simple";
+    const char *aggregate = heading;
+    if (!strncmp(aggregate, "Partial ", 8)) {
+        aggregate += 8;
+        mode = "Partial";
+    } else if (!strncmp(aggregate, "Finalize ", 9)) {
+        aggregate += 9;
+        mode = "Finalize";
+    }
+    const char *strategy = !strcmp(aggregate, "HashAggregate")    ? "Hashed"
+                           : !strcmp(aggregate, "GroupAggregate") ? "Sorted"
+                           : !strcmp(aggregate, "MixedAggregate") ? "Mixed"
+                           : !strcmp(aggregate, "Aggregate")      ? "Plain"
+                                                                  : NULL;
+    if (strategy) {
+        appendStringInfo(out, "\"Aggregate\",\"Strategy\":\"%s\",\"Partial Mode\":\"%s\"", strategy,
+                         mode);
+        return;
+    }
     char *name = parallel ? heading + 9 : heading;
+    static const char *const join_names[] = {"Nested Loop", "Hash", "Merge"};
+    static const char *const join_types[] = {"Inner", "Left", "Right",      "Full",
+                                             "Semi",  "Anti", "Right Semi", "Right Anti"};
+    for (size_t j = 0; j < lengthof(join_names); j++) {
+        size_t n = strlen(join_names[j]);
+        if (strncmp(name, join_names[j], n))
+            continue;
+        const char *suffix = name + n;
+        for (size_t t = 0; t < lengthof(join_types); t++) {
+            const char *expected = t ? psprintf(" %s Join", join_types[t]) : (j ? " Join" : "");
+            if (strcmp(suffix, expected))
+                continue;
+            escape_json(out, j ? psprintf("%s Join", join_names[j]) : join_names[j]);
+            appendStringInfo(out, ",\"Join Type\":\"%s\",\"Parallel Aware\":%s", join_types[t],
+                             parallel ? "true" : "false");
+            return;
+        }
+    }
     size_t i;
     for (i = 0; i < lengthof(types); i++) {
         size_t len = strlen(types[i]);
@@ -107,12 +177,66 @@ static void render_heading(StringInfo out, char *heading)
     escape_json(out, heading);
 }
 
+/* Text EXPLAIN flattens grouping sets into a sequence of key lines. Each
+ * hash set starts a phase; sorted sets share a phase until the next sort. */
+static bool group_sets(StringInfo out, List *details)
+{
+    int keys = 0;
+    bool grouped = false;
+    ListCell *lc;
+    foreach (lc, details) {
+        const char *line = lfirst(lc);
+        if (!strncmp(line, "Hash Key: ", 10) || !strcmp(line, "Group Key: ()"))
+            grouped = true;
+        if (!strncmp(line, "Group Key: ", 11))
+            keys++;
+    }
+    if (!grouped && keys < 2)
+        return false;
+    appendStringInfoString(out, ",\"Grouping Sets\":[");
+    bool open = false, sorted = false;
+    const char *sort = NULL;
+    foreach (lc, details) {
+        const char *line = lfirst(lc);
+        if (!strncmp(line, "Sort Key: ", 10)) {
+            sort = line + 10;
+            continue;
+        }
+        bool hash = !strncmp(line, "Hash Key: ", 10);
+        if (!hash && strncmp(line, "Group Key: ", 11))
+            continue;
+        if (!open || hash || !sorted || sort) {
+            if (open)
+                appendStringInfoString(out, "]},");
+            appendStringInfoChar(out, '{');
+            if (sort) {
+                appendStringInfoString(out, "\"Sort Key\":");
+                expression_list(out, sort);
+                appendStringInfoChar(out, ',');
+                sort = NULL;
+            }
+            appendStringInfoString(out, hash ? "\"Hash Keys\":[" : "\"Group Keys\":[");
+            sorted = !hash;
+            open = true;
+        } else
+            appendStringInfoChar(out, ',');
+        const char *value = line + (hash ? 10 : 11);
+        if (!strcmp(value, "()"))
+            appendStringInfoString(out, "[]");
+        else
+            expression_list(out, value);
+    }
+    appendStringInfoString(out, "]}]");
+    return true;
+}
+
 static void render_node(StringInfo out, ObservedNode *node)
 {
     ListCell *lc;
     check_stack_depth();
     appendStringInfoString(out, "{\"Node Type\":");
     render_heading(out, node->label);
+    appendStringInfoString(out, ",\"Text Format\":true");
     appendStringInfo(out,
                      ",\"Startup Cost\":%s,\"Total Cost\":%s,\"Plan Rows\":%s,\"Plan Width\":%s",
                      node->startup, node->total, node->rows, node->width);
@@ -126,11 +250,15 @@ static void render_node(StringInfo out, ObservedNode *node)
     if (node->never_executed)
         appendStringInfoString(out, ",\"Actual Loops\":0");
     if (node->details) {
+        bool grouped = group_sets(out, node->details);
         static const char *const keys[] = {"Filter",    "Index Cond", "Recheck Cond",
                                            "Hash Cond", "Merge Cond", "Join Filter",
-                                           "Sort Key",  "Group Key"};
+                                           "Sort Key",  "Group Key",  "Presorted Key"};
         foreach (lc, node->details) {
             char *detail = lfirst(lc);
+            if (grouped &&
+                (!strncmp(detail, "Group Key: ", 11) || !strncmp(detail, "Sort Key: ", 10)))
+                continue;
             size_t i;
             for (i = 0; i < lengthof(keys); i++) {
                 size_t n = strlen(keys[i]);
@@ -138,7 +266,11 @@ static void render_node(StringInfo out, ObservedNode *node)
                     appendStringInfoChar(out, ',');
                     escape_json(out, keys[i]);
                     appendStringInfoChar(out, ':');
-                    escape_json(out, detail + n + 2);
+                    if (!strcmp(keys[i], "Sort Key") || !strcmp(keys[i], "Group Key") ||
+                        !strcmp(keys[i], "Presorted Key"))
+                        expression_list(out, detail + n + 2);
+                    else
+                        escape_json(out, detail + n + 2);
                 }
             }
         }

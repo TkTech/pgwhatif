@@ -1,0 +1,19 @@
+--- a/src/backend/catalog/pg_type.c
++++ b/src/backend/catalog/pg_type.c
+@@ -14,4 +14,7 @@
+  */
+ #include "postgres.h"
++#ifdef PGWHATIF_STANDALONE
++#include "catalog_memory.h"
++#endif
+ 
+ #include "access/htup_details.h"
+@@ -769,4 +772,8 @@
+ RenameTypeInternal(Oid typeOid, const char *newTypeName, Oid typeNamespace)
+ {
++#ifdef PGWHATIF_STANDALONE
++	pgwhatif_rename_array_type(typeOid, newTypeName);
++	return;
++#endif
+ 	Relation	pg_type_desc;
+ 	HeapTuple	tuple;

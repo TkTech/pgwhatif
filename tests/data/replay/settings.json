@@ -1,0 +1,8 @@
+{
+  "hash_subplans": {"enable_mergejoin": "off", "enable_nestloop": "off"},
+  "interval_sign": {"IntervalStyle": ["postgres", "sql_standard"]},
+  "interval_output": {"IntervalStyle": ["postgres", "iso_8601"]},
+  "local_abbreviation": {"TimeZone": "America/Chicago", "timezone_abbreviations": ["Default", "Australia"]},
+  "plain_time": {},
+  "search_path": {"search_path": "alternate, public"}
+}

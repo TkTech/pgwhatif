@@ -1,0 +1,60 @@
+--- a/src/backend/executor/execMain.c
++++ b/src/backend/executor/execMain.c
+@@ -38,2 +38,3 @@
+ #include "postgres.h"
++#include "pgwhatif.h"
+ 
+@@ -77,2 +78,3 @@
+ static void InitPlan(QueryDesc *queryDesc, int eflags);
++static void InitPlanOutput(QueryDesc *queryDesc, PlanState *planstate);
+ static void CheckValidRowMarkRel(Relation rel, RowMarkType markType);
+@@ -835,14 +837,7 @@
+ static void
+ InitPlan(QueryDesc *queryDesc, int eflags)
+ {
+-	CmdType		operation = queryDesc->operation;
+ 	PlannedStmt *plannedstmt = queryDesc->plannedstmt;
+-	Plan	   *plan = plannedstmt->planTree;
+ 	List	   *rangeTable = plannedstmt->rtable;
+-	EState	   *estate = queryDesc->estate;
+-	PlanState  *planstate;
+-	TupleDesc	tupType;
+-	ListCell   *l;
+-	int			i;
+ 
+ 	/*
+@@ -852,4 +847,18 @@
++
++	InitPlanOutput(queryDesc, pgwhatif_init_plan_tree(queryDesc, eflags));
++}
++
++/* Shared by the executor and standalone EXPLAIN. No destination or tuple execution. */
++PlanState *
++pgwhatif_init_plan_tree(QueryDesc *queryDesc, int eflags)
++{
++	PlannedStmt *plannedstmt = queryDesc->plannedstmt;
++	Plan	   *plan = plannedstmt->planTree;
++	List	   *rangeTable = plannedstmt->rtable;
++	EState	   *estate = queryDesc->estate;
++	ListCell   *l;
++	int			i;
+ 
+ 	/*
+ 	 * initialize the node's execution state
+ 	 */
+@@ -990,5 +999,14 @@
+ 	 */
+-	planstate = ExecInitNode(plan, estate, eflags);
++	return ExecInitNode(plan, estate, eflags);
++}
++
++static void
++InitPlanOutput(QueryDesc *queryDesc, PlanState *planstate)
++{
++	CmdType		operation = queryDesc->operation;
++	EState	   *estate = queryDesc->estate;
++	Plan	   *plan = queryDesc->plannedstmt->planTree;
++	TupleDesc	tupType;
+ 
+ 	/*
+ 	 * Get the tuple descriptor describing the type of tuples to return.

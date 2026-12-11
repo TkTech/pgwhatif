@@ -6,6 +6,9 @@
 #include "catalog/pg_namespace_d.h"
 #include "catalog/pg_collation_d.h"
 #include "utils/lsyscache.h"
+#include "utils/builtins.h"
+#include "utils/datetime.h"
+#include "catalog/pg_type.h"
 #include "access/heaptoast.h"
 #include "utils/varlena.h"
 #include "utils/hsearch.h"
@@ -43,6 +46,20 @@ static uint32 read_word(const unsigned char **p)
     return value;
 }
 
+void pgwhatif_set_abbreviations(const char *name)
+{
+    for (size_t i = 0; i < lengthof(abbreviation_sets); i++) {
+        if (!strcmp(name, abbreviation_sets[i].name)) {
+            /* PostgreSQL caches resolved pg_tz pointers inside the table. */
+            TimeZoneAbbrevTable *table = palloc(abbreviation_sets[i].size);
+            memcpy(table, abbreviation_sets[i].data, abbreviation_sets[i].size);
+            InstallTimeZoneAbbrevs(table);
+            return;
+        }
+    }
+    elog(ERROR, "timezone_abbreviations set %s is not included in this PostgreSQL build", name);
+}
+
 void pgwhatif_catalog_init(void)
 {
     const unsigned char *p = builtin_catalog;
@@ -50,6 +67,7 @@ void pgwhatif_catalog_init(void)
     if (builtins)
         return;
     old = MemoryContextSwitchTo(TopMemoryContext);
+    pgwhatif_set_abbreviations("Default");
     while (p < builtin_catalog + sizeof(builtin_catalog) - 1) {
         CatalogTable *table = palloc0(sizeof(*table));
         int i;
@@ -287,6 +305,23 @@ List *pgwhatif_namespace_path(void)
 }
 
 /* Snapshot rows have request lifetime. Never append them to the built-in lists. */
+
+void pgwhatif_rename_array_type(Oid oid, const char *name)
+{
+    CatalogTable *types = overlay_table(TypeRelationId);
+    int key = Anum_pg_type_oid;
+    Datum value = ObjectIdGetDatum(oid);
+    HeapTuple tuple = NULL;
+    collect_rows(types, &key, 1, &value, &tuple, NULL);
+    if (!tuple)
+        elog(ERROR, "cannot rename a built-in type in the snapshot");
+    namestrcpy(&((Form_pg_type)GETSTRUCT(tuple))->typname, name);
+    /* Only overlay lookup indexes are affected. Rebuild on next lookup. */
+    ListCell *lc;
+    foreach (lc, types->indexes)
+        hash_destroy(((RowIndex *)lfirst(lc))->buckets);
+    types->indexes = NIL;
+}
 
 void pgwhatif_overlay_reset(void)
 {

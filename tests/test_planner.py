@@ -75,7 +75,10 @@ def test_generic_plan_and_estimator(check, snapshot, heap_plan):
     baseline = check(LOOKUP, snapshot)
     assert baseline["explain"][0]["Plan"] == heap_plan[0]["Plan"]
     assert any(
-        e.get("function") == "eqsel" and e["columns"] == ["orders.id"] for e in baseline["trace"]
+        e.get("function") == "eqsel"
+        and e["columns"]
+        == [{"schema": "public", "table": "orders", "name": "id", "relation_number": 1}]
+        for e in baseline["trace"]
     )
 
 
@@ -478,6 +481,10 @@ def test_source_spans_and_decisions(check, indexed_snapshot):
     joined = check(source_sql, indexed_snapshot)
     assert all(e.get("group") for e in joined["trace"] if e["kind"] in ("path", "comparison"))
     assert any(e["kind"] == "comparison" and e["relations"] for e in joined["trace"])
+    nested = check(
+        "SELECT (SELECT max(id) FROM orders), (SELECT min(id) FROM orders)", indexed_snapshot
+    )
+    assert len({e["query_block"] for e in nested["trace"] if e["kind"] == "relation"}) == 2
     source = source_sql.encode()
     spans = {(s["kind"], source[s["start"] : s["end"]].decode()) for s in joined["source_spans"]}
     assert {

@@ -1,0 +1,17 @@
+--- a/src/backend/utils/adt/datetime.c
++++ b/src/backend/utils/adt/datetime.c
+@@ -2292,6 +2292,14 @@
+ 	}
+ 
++#ifdef PGWHATIF_STANDALONE
++	/* TIME ignores the offset after validating the named zone. Preserve the
++	 * checks below for a partial date or a daylight-saving modifier. */
++	if (!need_offset && !(fmask & DTK_M(DTZMOD)) &&
++		((fmask & DTK_DATE_M) == 0 || (fmask & DTK_DATE_M) == DTK_DATE_M))
++		return 0;
++#endif
++
+ 	/*
+ 	 * Likewise, if we had a dynamic timezone abbreviation, resolve it now.
+ 	 */
+ 	if (abbrevTz != NULL)

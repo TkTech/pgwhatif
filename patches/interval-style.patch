@@ -1,0 +1,35 @@
+--- a/src/backend/utils/adt/timestamp.c
++++ b/src/backend/utils/adt/timestamp.c
+@@ -891,3 +891,23 @@
+ interval_in(PG_FUNCTION_ARGS)
+ {
++#ifdef PGWHATIF_STANDALONE
++	if (IntervalStyle < 0)
++	{
++		Datum		standard, traditional;
++		Interval   *a, *b;
++
++		IntervalStyle = INTSTYLE_SQL_STANDARD;
++		standard = interval_in(fcinfo);
++		IntervalStyle = INTSTYLE_POSTGRES;
++		traditional = interval_in(fcinfo);
++		IntervalStyle = -1;
++		if (fcinfo->isnull)
++			return traditional;
++		a = DatumGetIntervalP(standard);
++		b = DatumGetIntervalP(traditional);
++		if (a->month != b->month || a->day != b->day || a->time != b->time)
++			elog(ERROR, "this interval requires the executing session's IntervalStyle");
++		return traditional;
++	}
++#endif
+ 	char	   *str = PG_GETARG_CSTRING(0);
+@@ -973,4 +993,8 @@
+ interval_out(PG_FUNCTION_ARGS)
+ {
++#ifdef PGWHATIF_STANDALONE
++	if (IntervalStyle < 0)
++		elog(ERROR, "this expression requires the executing session's IntervalStyle");
++#endif
+ 	Interval   *span = PG_GETARG_INTERVAL_P(0);
+ 	char	   *result;

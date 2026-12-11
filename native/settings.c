@@ -1,4 +1,5 @@
 #include "postgres.h"
+#include "pgtime.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_namespace_d.h"
 #include "catalog_memory.h"
@@ -56,11 +57,33 @@ static void apply(const Setting *s, const char *text)
     }
 }
 
+/* A supplied effective path already excludes schemas inaccessible to the session. */
+List *pgwhatif_search_path(JsonbContainer *snapshot)
+{
+    List *names = NIL;
+    ListCell *lc;
+    if (pgwhatif_field(snapshot, "search_path")) {
+        foreach (lc, pgwhatif_items(snapshot, "search_path"))
+            names = lappend(names, pgwhatif_string_value(lfirst(lc)));
+    } else {
+        JsonbValue *settings = pgwhatif_field(snapshot, "settings");
+        char *path = settings
+                         ? pgwhatif_string_field(pgwhatif_object(settings), "search_path", "public")
+                         : "public";
+        if (!SplitIdentifierString(pstrdup(path), ',', &names))
+            elog(ERROR, "invalid search_path");
+        foreach (lc, names)
+            if (!strcmp(lfirst(lc), "$user"))
+                elog(ERROR, "search_path contains $user; supply the executing session's resolved "
+                            "search_path");
+    }
+    return names;
+}
+
 void pgwhatif_settings(JsonbContainer *snapshot)
 {
     JsonbValue *values = pgwhatif_field(snapshot, "settings");
-    List *names = NIL;
-    List *explicit = pgwhatif_items(snapshot, "search_path");
+    List *names;
     List *path = NIL;
     ListCell *lc;
     size_t i;
@@ -89,11 +112,11 @@ void pgwhatif_settings(JsonbContainer *snapshot)
                     elog(ERROR, "invalid value for constraint_exclusion: %s", v);
                 continue;
             }
-            if (!strcmp(name, "search_path")) {
-                if (!SplitIdentifierString(v, ',', &names))
-                    elog(ERROR, "invalid search_path");
+            if (!strcmp(name, "TimeZone") || !strcmp(name, "DateStyle") ||
+                !strcmp(name, "IntervalStyle") || !strcmp(name, "timezone_abbreviations"))
+                continue; /* Applied before interpreting time-dependent catalog expressions. */
+            if (!strcmp(name, "search_path"))
                 continue;
-            }
             for (i = 0; i < lengthof(settings); i++)
                 if (!strcmp(name, settings[i].name))
                     break;
@@ -105,14 +128,10 @@ void pgwhatif_settings(JsonbContainer *snapshot)
                 apply(&settings[i], v);
         }
     }
-    if (explicit) {
-        names = NIL;
-        foreach (lc, explicit)
-            names = lappend(names, pgwhatif_string_value(lfirst(lc)));
-    } else if (!values || !pgwhatif_field(pgwhatif_object(values), "search_path"))
-        names = list_make1("public");
+    names = pgwhatif_search_path(snapshot);
     foreach (lc, names) {
-        Oid oid = get_namespace_oid(lfirst(lc), true);
+        const char *name = lfirst(lc);
+        Oid oid = get_namespace_oid(name, true);
         if (OidIsValid(oid))
             path = list_append_unique_oid(path, oid);
     }

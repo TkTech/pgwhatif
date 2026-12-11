@@ -86,6 +86,12 @@ def test_packaged_worker(plan, major, release):
     assert "Index" in scenario["explain"][0]["Plan"]["Node Type"]
     error = plan(major, {"sql": "SELECT * FROM orders"})
     assert "does not exist" in error["error"]
+    invalid = plan(
+        major, {"sql": "SELECT $1::float8 IS NULL", "mode": "custom", "parameters": [float("nan")]}
+    )
+    assert "Non-finite number" in invalid["error"]
+    snapshot["relations"][0]["columns"][0]["n_distnict"] = 1
+    assert "n_distnict" in plan(major, {"sql": "SELECT 1", "snapshot": snapshot})["error"]
 
 
 def test_worker_inspects_sql_without_catalog(plan, major):

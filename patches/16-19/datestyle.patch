@@ -1,0 +1,30 @@
+--- a/src/backend/commands/variable.c
++++ b/src/backend/commands/variable.c
+@@ -139,4 +139,8 @@
+ 		else if (pg_strcasecmp(tok, "DEFAULT") == 0)
+ 		{
++#ifdef PGWHATIF_STANDALONE
++			/* No server-side reset value exists in the snapshot. */
++			elog(ERROR, "supply an explicit session DateStyle instead of DEFAULT");
++#else
+ 			/*
+ 			 * Easiest way to get the current DEFAULT state is to fetch the
+@@ -168,4 +172,5 @@
+ 			guc_free(subval);
+ 			guc_free(subextra);
++#endif
+ 		}
+ 		else
+@@ -186,4 +191,12 @@
+ 		return false;
+ 	}
++
++#ifdef PGWHATIF_STANDALONE
++	/* The caller owns the two integers consumed by assign_datestyle. */
++	myextra = (int *) *extra;
++	myextra[0] = newDateStyle;
++	myextra[1] = newDateOrder;
++	return true;
++#endif
+ 
+ 	/*

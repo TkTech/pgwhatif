@@ -126,6 +126,8 @@ def test_edits_respect_search_path_and_settings(major):
         "CREATE TABLE t (v int CHECK(v > 0))"
     )
     assert plan("SELECT * FROM t WHERE v < 0", snapshot=base).root.node_type == "Result"
+    base.settings = {"search_path": ' "public" '}
+    assert base.apply("CREATE TABLE visible (v int)").relation("visible").schema == "public"
     base.settings = {"search_path": "private, public"}
     with pytest.raises(PlanError, match="schema-qualify"):
         base.apply("CREATE TABLE shadow (v int)")

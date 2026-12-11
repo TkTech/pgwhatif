@@ -27,6 +27,7 @@ class BuildEngines(build_py):
                 not stamp.is_file()
                 or json.loads(stamp.read_text()) != manifest(release)
                 or not (directory / LIBRARY).is_file()
+                or not (directory / "settings.json").is_file()
             ):
                 subprocess.run(
                     [sys.executable, "tools/build.py", "native", "--version", major],
@@ -60,6 +61,7 @@ setup(
             "engines/*/LICENSE.md",
             "engines/*/POSTGRES-LICENSE",
             "engines/*/manifest.json",
+            "engines/*/settings.json",
         ]
     },
     distclass=EngineDistribution,
