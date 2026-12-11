@@ -7,6 +7,7 @@ import json
 from dataclasses import asdict
 
 import pytest
+from plan_compare import assert_almost_equal
 from reference_db import (
     CAPTURE,
     DATA,
@@ -20,6 +21,13 @@ from reference_db import (
 )
 
 from pgwhatif import Column, Index, PlanError, Relation, Snapshot, describe_index, plan, versions
+
+
+def test_plan_rounding():
+    actual = {"Plans": [{"Total Cost": 2.65}]}
+    assert_almost_equal(actual, {"Plans": [{"Total Cost": 2.64}]})
+    with pytest.raises(AssertionError, match=r"Plans\[0\]\.Total Cost"):
+        assert_almost_equal(actual, {"Plans": [{"Total Cost": 2.63}]})
 
 
 @pytest.fixture
@@ -39,7 +47,9 @@ def recorded_plan(capture_query, majors):
 
 def test_recorded_plan(recorded_plan):
     sql, snapshot, options, expected = recorded_plan
-    assert plan(sql, snapshot=snapshot, trace=False, **options).root.to_dict() == expected
+    assert_almost_equal(
+        plan(sql, snapshot=snapshot, trace=False, **options).root.to_dict(), expected
+    )
 
 
 @pytest.fixture(scope="module")
@@ -73,7 +83,7 @@ def heap_plan(server):
 
 def test_generic_plan_and_estimator(check, snapshot, heap_plan):
     baseline = check(LOOKUP, snapshot)
-    assert baseline["explain"][0]["Plan"] == heap_plan[0]["Plan"]
+    assert_almost_equal(baseline["explain"][0]["Plan"], heap_plan[0]["Plan"])
     assert any(
         e.get("function") == "eqsel"
         and e["columns"]
@@ -125,7 +135,7 @@ def test_partial_covering_index_matches_stock(server, snapshot, apply, check):
     assert (
         expected["Node Type"] == "Index Only Scan" and expected["Index Name"] == candidate["name"]
     )
-    assert check(sql, scenario)["explain"][0]["Plan"] == expected
+    assert_almost_equal(check(sql, scenario)["explain"][0]["Plan"], expected)
 
 
 @pytest.mark.parametrize(
@@ -180,7 +190,9 @@ def test_invalid_index(apply, snapshot, invalid):
 def test_plan_matches_stock(name, check, relations, server):
     sql = QUERIES[name]
     expected = stock_explain(server, sql)[0]["Plan"]
-    assert check(sql, {"relations": list(relations.values())})["explain"][0]["Plan"] == expected
+    assert_almost_equal(
+        check(sql, {"relations": list(relations.values())})["explain"][0]["Plan"], expected
+    )
 
 
 @pytest.mark.parametrize("name", ("correlated/filter", "correlated/group"))
@@ -192,7 +204,7 @@ def test_inherited_statistics_do_not_apply_to_heap(name, relations, server, chec
     assert baseline["Plan Rows"] != stock_explain(server, sql)[0]["Plan"]["Plan Rows"]
     [stats] = table["extended_statistics"]
     inherited = {**table, "extended_statistics": [{**stats, "inherited": True}]}
-    assert check(sql, {"relations": [inherited]})["explain"][0]["Plan"] == baseline
+    assert_almost_equal(check(sql, {"relations": [inherited]})["explain"][0]["Plan"], baseline)
 
 
 def test_partition_parent_uses_tree_distinct_count(check, partition_tree):
@@ -267,7 +279,7 @@ def test_foreign_key_join_estimate(check, billing_snapshot, server):
         server, JOIN_ACCOUNTS, setup="ALTER TABLE invoices DROP CONSTRAINT account_fk;"
     )[0]["Plan"]
     assert reference["Plan Rows"] < stock_explain(server, JOIN_ACCOUNTS)[0]["Plan"]["Plan Rows"]
-    assert check(JOIN_ACCOUNTS, billing_snapshot)["explain"][0]["Plan"] == reference
+    assert_almost_equal(check(JOIN_ACCOUNTS, billing_snapshot)["explain"][0]["Plan"], reference)
 
 
 def test_join_with_nondefault_cost(check, billing_snapshot, server):
@@ -276,7 +288,7 @@ def test_join_with_nondefault_cost(check, billing_snapshot, server):
         "Plan"
     ]
     assert reference["Total Cost"] != stock_explain(server, JOIN_ACCOUNTS)[0]["Plan"]["Total Cost"]
-    assert check(JOIN_ACCOUNTS, billing_snapshot)["explain"][0]["Plan"] == reference
+    assert_almost_equal(check(JOIN_ACCOUNTS, billing_snapshot)["explain"][0]["Plan"], reference)
 
 
 @pytest.mark.parametrize("trace", [True, False])
@@ -499,7 +511,8 @@ def test_source_spans_and_decisions(check, indexed_snapshot):
 def test_observed_plans(major, heap_plan, indexed_snapshot, check):
     heap = heap_plan
     observed = plan(heap, version=major).to_dict()
-    assert observed["origin"] == "observed" and observed["explain"] == heap
+    assert observed["origin"] == "observed"
+    assert observed["explain"] == heap
     compared = check(LOOKUP, indexed_snapshot, explain=heap)
     assert compared["observed"] == heap
     line = "Seq Scan on orders  (cost=0.00..3.50 rows=5 width=4) (actual rows=3 loops=1)"

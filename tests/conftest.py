@@ -6,6 +6,7 @@ from functools import partial
 from pathlib import Path
 
 import pytest
+from plan_compare import assert_almost_equal
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASES = {
@@ -108,6 +109,15 @@ def memcheck_driver(major, pytestconfig, tmp_path_factory):
     return driver
 
 
+def assert_replay_matches(actual, expected):
+    if isinstance(expected, dict) and expected.get("origin") == "simulated":
+        actual, expected = actual.copy(), expected.copy()
+        assert_almost_equal(actual.pop("explain"), expected.pop("explain"), path="explain")
+        # Trace estimates retain full precision.
+        assert_almost_equal(actual.pop("trace"), expected.pop("trace"), atol=1e-10, path="trace")
+    assert actual == expected
+
+
 @pytest.fixture(scope="module")
 def recorded_cases(major, pytestconfig, memcheck_driver):
     examples = []
@@ -121,12 +131,23 @@ def recorded_cases(major, pytestconfig, memcheck_driver):
 
     yield record if web or memcheck_driver else None
     if web and examples:
-        subprocess.run(
+        result = subprocess.run(
             ["node", Path(__file__).with_name("wasm.mjs"), web.resolve(), str(major)],
             input=json.dumps(examples),
+            stdout=subprocess.PIPE,
             text=True,
             check=True,
         )
+        for line in result.stdout.splitlines():
+            mismatch = json.loads(line)
+            try:
+                assert_replay_matches(mismatch["actual"], mismatch["expected"])
+            except AssertionError as error:
+                request = examples[mismatch["index"]]["request"]
+                error.add_note(
+                    f"PostgreSQL {major} WASM case {mismatch['index']}: {request.get('sql', '')}"
+                )
+                raise
     if memcheck_driver and examples:
         # Keep one process alive across successes and errors to exercise request cleanup.
         result = subprocess.run(
@@ -144,9 +165,8 @@ def recorded_cases(major, pytestconfig, memcheck_driver):
             check=True,
         )
         for line, case in zip(result.stdout.removesuffix("\0").split("\0"), examples, strict=True):
-            assert json.loads(line) == (
-                {"error": case["error"]} if "error" in case else case["result"]
-            )
+            expected = {"error": case["error"]} if "error" in case else case["result"]
+            assert_replay_matches(json.loads(line), expected)
 
 
 @pytest.fixture

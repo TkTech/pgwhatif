@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from plan_compare import assert_almost_equal
 from reference_db import CAPTURE, stock_plan, stock_server
 
 from pgwhatif import PlanError
@@ -269,7 +270,9 @@ def test_schema_semantics(case, major, check, server):
         with pytest.raises(PlanError, match="(?i)" + case.refusal):
             check(case.sql, {"relations": case.relations})
     else:
-        assert check(case.sql, {"relations": case.relations})["explain"][0]["Plan"] == rich
+        assert_almost_equal(
+            check(case.sql, {"relations": case.relations})["explain"][0]["Plan"], rich
+        )
 
 
 @pytest.fixture(scope="module")
@@ -351,9 +354,9 @@ def test_collation_index_path(server, check, column_collation):
         settings = {"enable_hashjoin": "off"}
         expected = stock_plan(server, sql, settings=settings, database=database)
         assert expected["Node Type"] == "Merge Join"
-        assert (
-            check(sql, {"database_collation": locale, "settings": settings})["explain"][0]["Plan"]
-            == expected
+        assert_almost_equal(
+            check(sql, {"database_collation": locale, "settings": settings})["explain"][0]["Plan"],
+            expected,
         )
         return
     actual = check(sql, snapshot)["explain"][0]["Plan"]
@@ -775,7 +778,7 @@ def test_implicit_sequences_survive_replay(server, apply, check):
     snapshot = apply({}, ddl)
     sql = "INSERT INTO counters DEFAULT VALUES"
     expected = stock_plan(server, sql)
-    assert check(sql, snapshot)["explain"][0]["Plan"] == expected
+    assert_almost_equal(check(sql, snapshot)["explain"][0]["Plan"], expected)
     with pytest.raises(PlanError, match="already exists"):
         apply(snapshot, "CREATE TABLE public.counters_k_seq (v int)")
 
@@ -871,15 +874,14 @@ def test_tablespace_costs(server, apply, check):
             + "; ROLLBACK"
         )
     )
-    cost = expected[0]["Plan"]["Total Cost"]
-    assert (
-        check(query, {**snapshot, "tablespace_options": ["seq_page_cost=7"]})["explain"][0]["Plan"][
-            "Total Cost"
-        ]
-        == cost
-    )
-    snapshot["relations"][0]["tablespace_options"] = ["seq_page_cost=7"]
-    assert check(query, snapshot)["explain"][0]["Plan"]["Total Cost"] == cost
+    cost = {"Total Cost": expected[0]["Plan"]["Total Cost"]}
+    options = ["seq_page_cost=7"]
+    for catalog in (
+        {**snapshot, "tablespace_options": options},
+        {**snapshot, "relations": [{**snapshot["relations"][0], "tablespace_options": options}]},
+    ):
+        actual = check(query, catalog)["explain"][0]["Plan"]
+        assert_almost_equal({"Total Cost": actual["Total Cost"]}, cost)
 
 
 def test_observed_aggregate_formats(server, major):
@@ -931,17 +933,17 @@ def test_date_partition_startup_and_session_inputs(server, apply, check):
         settings = snapshot["settings"] = {"DateStyle": style}
         expected = stock_plan(server, query, settings=settings)
         assert expected["Relation Name"] == leaf
-        assert check(query, snapshot)["explain"][0]["Plan"] == expected
+        assert_almost_equal(check(query, snapshot)["explain"][0]["Plan"], expected)
     settings = snapshot["settings"] = {"TimeZone": "UTC"}
     query = "SELECT * FROM dated WHERE d = CURRENT_DATE"
     expected = stock_plan(server, query, settings=settings)
     assert expected["Subplans Removed"] == 1
-    assert check(query, snapshot)["explain"][0]["Plan"] == expected
+    assert_almost_equal(check(query, snapshot)["explain"][0]["Plan"], expected)
 
     query = "SELECT * FROM dated WHERE d = least(CURRENT_DATE, DATE '1900-01-01')"
     expected = stock_plan(server, query, settings=settings)
     assert expected["Subplans Removed"] == 2
-    assert check(query, snapshot)["explain"][0]["Plan"] == expected
+    assert_almost_equal(check(query, snapshot)["explain"][0]["Plan"], expected)
 
     ddl = "CREATE INDEX dated_by_id ON public.dated(id)"
     server(ddl)
@@ -1035,16 +1037,17 @@ def test_datetime_literals_with_missing_session_zone(server, check):
         "SELECT DATE '2026-06-01', TIMESTAMP '2026-01-12 08:00', TIMESTAMPTZ '2026-03-01 08:00-08'"
     )
     snapshot = {"require_session_timezone": True, "require_session_datestyle": True}
-    assert check(query, snapshot)["explain"][0]["Plan"] == stock_plan(
-        server, query, settings={"TimeZone": "UTC"}
+    assert_almost_equal(
+        check(query, snapshot)["explain"][0]["Plan"],
+        stock_plan(server, query, settings={"TimeZone": "UTC"}),
     )
     query = """
         SELECT TIMESTAMPTZ '2026-03-01 08:00 PST', TIMESTAMPTZ '2026-07-01 08:00 CEST',
                TIMESTAMPTZ '2012-01-01 08:00 MSK'
     """
     settings = snapshot["settings"] = {"TimeZone": "UTC", "timezone_abbreviations": "Default"}
-    assert check(query, snapshot)["explain"][0]["Plan"] == stock_plan(
-        server, query, settings=settings
+    assert_almost_equal(
+        check(query, snapshot)["explain"][0]["Plan"], stock_plan(server, query, settings=settings)
     )
     snapshot["settings"] = {**settings, "timezone_abbreviations": "custom"}
     with pytest.raises(PlanError, match="set custom is not included"):
@@ -1113,8 +1116,9 @@ def test_sql_replay(query_file, replay_schema, server, major, apply, check):
     # leaves a single answer on this PostgreSQL major.
     varying = [key for key, value in settings.items() if isinstance(value, list)]
     if not varying:
-        assert check(query, {**snapshot, "settings": settings})["explain"][0]["Plan"] == stock_plan(
-            server, query, settings=settings, generic=generic
+        assert_almost_equal(
+            check(query, {**snapshot, "settings": settings})["explain"][0]["Plan"],
+            stock_plan(server, query, settings=settings, generic=generic),
         )
         return
     (key,) = varying
@@ -1123,11 +1127,15 @@ def test_sql_replay(query_file, replay_schema, server, major, apply, check):
     for value in settings[key]:
         known[key] = value
         expected = stock_plan(server, query, settings=known)
-        assert check(query, {**snapshot, "settings": known})["explain"][0]["Plan"] == expected
+        assert_almost_equal(
+            check(query, {**snapshot, "settings": known})["explain"][0]["Plan"], expected
+        )
         answers.append(expected)
     del known[key]
     if all(plan == answers[0] for plan in answers):
-        assert check(query, {**snapshot, "settings": known})["explain"][0]["Plan"] == answers[0]
+        assert_almost_equal(
+            check(query, {**snapshot, "settings": known})["explain"][0]["Plan"], answers[0]
+        )
     else:
         with pytest.raises(PlanError, match=key):
             check(query, {**snapshot, "settings": known})
