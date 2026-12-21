@@ -57,26 +57,32 @@ static void apply(const Setting *s, const char *text)
     }
 }
 
-/* A supplied effective path already excludes schemas inaccessible to the session. */
-List *pgwhatif_search_path(JsonbContainer *snapshot)
+List *pgwhatif_parse_search_path(const char *path)
 {
     List *names = NIL;
     ListCell *lc;
-    if (pgwhatif_field(snapshot, "search_path")) {
-        foreach (lc, pgwhatif_items(snapshot, "search_path"))
-            names = lappend(names, pgwhatif_string_value(lfirst(lc)));
-    } else {
+    if (!SplitIdentifierString(pstrdup(path), ',', &names))
+        elog(ERROR, "invalid search_path");
+    foreach (lc, names)
+        if (!strcmp(lfirst(lc), "$user"))
+            elog(ERROR, "search_path contains $user; supply the executing session's resolved "
+                        "search_path");
+    return names;
+}
+
+/* A supplied effective path already excludes schemas inaccessible to the session. */
+List *pgwhatif_search_path(JsonbContainer *snapshot)
+{
+    if (!pgwhatif_field(snapshot, "search_path")) {
         JsonbValue *settings = pgwhatif_field(snapshot, "settings");
-        char *path = settings
-                         ? pgwhatif_string_field(pgwhatif_object(settings), "search_path", "public")
-                         : "public";
-        if (!SplitIdentifierString(pstrdup(path), ',', &names))
-            elog(ERROR, "invalid search_path");
-        foreach (lc, names)
-            if (!strcmp(lfirst(lc), "$user"))
-                elog(ERROR, "search_path contains $user; supply the executing session's resolved "
-                            "search_path");
+        return pgwhatif_parse_search_path(
+            settings ? pgwhatif_string_field(pgwhatif_object(settings), "search_path", "public")
+                     : "public");
     }
+    List *names = NIL;
+    ListCell *lc;
+    foreach (lc, pgwhatif_items(snapshot, "search_path"))
+        names = lappend(names, pgwhatif_string_value(lfirst(lc)));
     return names;
 }
 

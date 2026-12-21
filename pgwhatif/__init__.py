@@ -80,6 +80,7 @@ __all__ = [
     "SourceSpan",
     "TraceEvent",
     "describe_index",
+    "parse_search_path",
     "plan",
     "versions",
 ]
@@ -146,6 +147,17 @@ def _request(request: dict[str, object], major: int) -> dict[str, Any]:
     if "error" in document:
         raise PlanError(document["error"])
     return cast(dict[str, Any], document)
+
+
+def parse_search_path(value: str, *, version: int = versions[-1]) -> list[str]:
+    """Parse an explicit search_path with PostgreSQL's identifier rules.
+
+    Returns the named schemas in order. Resolve $user and schema permissions
+    in the original session before passing the path.
+    """
+    if version not in versions:
+        raise ValueError(f"Unsupported PostgreSQL major {version!r}. Choose one of {versions}.")
+    return cast(list[str], _request({"parse_search_path": value}, version)["search_path"])
 
 
 def describe_index(definition: str, *, version: int = versions[-1]) -> IndexDescription:

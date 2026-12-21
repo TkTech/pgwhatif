@@ -31,6 +31,7 @@ extern Relation pgwhatif_snapshot_lookup(JsonbContainer *spec, const char *schem
                                          const char *name);
 extern void pgwhatif_default_tablespace(JsonbContainer *spec);
 extern bool pgwhatif_check_rewrite_rules(Node *node, void *context);
+extern List *pgwhatif_parse_search_path(const char *path);
 extern List *pgwhatif_search_path(JsonbContainer *snapshot);
 extern void pgwhatif_settings(JsonbContainer *snapshot);
 extern Node *pgwhatif_raw_expression(const char *sql);

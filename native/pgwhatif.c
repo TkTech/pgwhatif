@@ -706,6 +706,20 @@ static char *plan_request(const char *input)
         return pgwhatif_apply(snapshot ? pgwhatif_object(snapshot) : NULL,
                               pgwhatif_string_field(req, "apply", NULL));
     }
+    if (pgwhatif_field(req, "parse_search_path")) {
+        List *names =
+            pgwhatif_parse_search_path(pgwhatif_string_field(req, "parse_search_path", NULL));
+        StringInfoData out;
+        initStringInfo(&out);
+        appendStringInfoString(&out, "{\"search_path\":[");
+        foreach (lc, names) {
+            if (lc != list_head(names))
+                appendStringInfoChar(&out, ',');
+            escape_json(&out, lfirst(lc));
+        }
+        appendStringInfoString(&out, "]}");
+        return out.data;
+    }
     if (pgwhatif_field(req, "describe_index")) {
         IndexStmt *idx =
             pgwhatif_index_statement(pgwhatif_string_field(req, "describe_index", NULL));

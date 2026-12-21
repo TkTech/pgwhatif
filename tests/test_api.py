@@ -20,14 +20,25 @@ from pgwhatif import (
     PartitionKey,
     PartitionParent,
     PathEvent,
+    PlanError,
     PlanNode,
     PlanResult,
     Relation,
     RelationEvent,
     SelectivityEvent,
     Snapshot,
+    parse_search_path,
     plan,
 )
+
+
+def test_parse_search_path(major: int) -> None:
+    path = parse_search_path('PUBLIC, "Sales, ""East"""', version=major)
+    assert assert_type(path, list[str]) == ["public", 'Sales, "East"']
+    with pytest.raises(PlanError, match="resolved search_path"):
+        parse_search_path('"$user", public', version=major)
+    with pytest.raises(PlanError, match="invalid search_path"):
+        parse_search_path("public,", version=major)
 
 
 def test_qualified_relation_and_column_lookup() -> None:
